@@ -1,0 +1,47 @@
+# ── Python ──────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+.eggs/
+
+# ── Node ────────────────────────────────────────────────────────────────
+node_modules/
+frontend/dist/
+
+# ── IDE / Editor ────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ── OS ──────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+
+# ── Env & Secrets ──────────────────────────────────────────────────────
+.env
+backend/.env
+*.local
+
+# ── Runtime data (contains API keys persisted from dashboard) ──────────
+backend/data/settings.json
+backend/data/*.db
+
+# ── Claude Code local settings ─────────────────────────────────────────
+.claude/
+
+# ── Logs ────────────────────────────────────────────────────────────────
+backend/logs/
+logs/
+
+# ── Docker ──────────────────────────────────────────────────────────────
+pgdata/
+redisdata/
+offline_images/*.tar
+
+# ── Misc ────────────────────────────────────────────────────────────────
+*.log
+*.gz
+.pytest_cache/

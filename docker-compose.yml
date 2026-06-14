@@ -1,0 +1,157 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# Pentest Platform — Docker Compose
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# Start:   ./deploy/start.sh          (recommended — one-click)
+#          docker compose up -d       (manual)
+# Stop:    docker compose down
+# Logs:    docker compose logs -f backend
+#
+# ── Docker socket mount ──────────────────────────────────────────────────────
+#
+# The backend needs access to the Docker daemon to launch sandbox containers
+# for PoC verification.  Depending on your environment the socket path varies:
+#
+#   Native Linux              /var/run/docker.sock
+#   WSL2 + Docker Desktop     /var/run/docker.sock  (auto-mounted by Docker Desktop)
+#   WSL2 + native dockerd     /var/run/docker.sock
+#   Docker Desktop (Windows)  //var/run/docker.sock (Git Bash / MSYS2)
+#   Docker Desktop (Windows)  npipe:////./pipe/docker_engine  (native CMD / PowerShell)
+#
+# If the default volume mount does not work for your setup, either:
+#   1. Set the DOCKER_SOCKET env var before running docker compose, or
+#   2. Edit the backend.volumes section below.
+#
+#   Example (Windows Docker Desktop via TCP):
+#     export DOCKER_SOCKET=tcp://localhost:2375
+#     docker compose up -d
+#
+#   Example (remote Docker host):
+#     export DOCKER_SOCKET=tcp://192.168.1.100:2375
+#     DOCKER_HOST=tcp://192.168.1.100:2375 docker compose up -d
+#
+# ═══════════════════════════════════════════════════════════════════════════════
+
+services:
+  # ── PostgreSQL ──────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    container_name: pentest-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER:-pentest}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-pentest-secret}
+      POSTGRES_DB: ${DB_NAME:-pentest}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-pentest} -d ${DB_NAME:-pentest}"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - pentest-net
+
+  # ── Redis ──────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: pentest-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redisdata:/data
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - pentest-net
+
+  # ── Backend (FastAPI + LangGraph) ───────────────────────────────────────────
+  backend:
+    build:
+      context: .
+      dockerfile: deploy/backend.Dockerfile
+      args:
+        # Remove or override to disable Tsinghua mirror:
+        #   docker compose build --build-arg PIP_INDEX=https://pypi.org/simple backend
+        PIP_INDEX: ${PIP_INDEX:-https://pypi.tuna.tsinghua.edu.cn/simple}
+    container_name: pentest-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      # Override hostnames to point at compose services
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      # Docker daemon access — DOCKER_HOST is the canonical Docker env var;
+      # DOCKER_SOCKET is our app-level override (see core/config.py).
+      - DOCKER_HOST=${DOCKER_HOST:-unix:///var/run/docker.sock}
+      - DOCKER_SOCKET=${DOCKER_SOCKET:-}
+    volumes:
+      # ── Docker socket ────────────────────────────────────────────────────
+      # Default: native Linux / WSL2 path.
+      # Override with DOCKER_SOCKET env var for other environments:
+      #   Windows (Git Bash):    DOCKER_SOCKET=//var/run/docker.sock
+      #   Windows (CMD / PS):    DOCKER_SOCKET=npipe:////./pipe/docker_engine
+      #   TCP fallback:          DOCKER_SOCKET=tcp://localhost:2375
+      - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
+      # Offline Docker images (air-gap fallback)
+      - ./offline_images:/offline_images:ro
+      # Persistent logs
+      - ./logs:/app/logs
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - pentest-net
+
+  # ── Frontend (Vue3 SPA + Nginx) ────────────────────────────────────────────
+  frontend:
+    build:
+      context: .
+      dockerfile: deploy/frontend.Dockerfile
+      args:
+        # Remove or override to disable npmmirror:
+        #   docker compose build --build-arg NPM_REGISTRY=https://registry.npmjs.org frontend
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
+    container_name: pentest-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "${FRONTEND_PORT:-80}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:80/health"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+    networks:
+      - pentest-net
+
+# ── volumes ──────────────────────────────────────────────────────────────────
+volumes:
+  pgdata:
+  redisdata:
+
+# ── networks ─────────────────────────────────────────────────────────────────
+networks:
+  pentest-net:
+    driver: bridge
