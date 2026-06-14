@@ -28,8 +28,8 @@
 ### 1. 克隆仓库
 
 ```bash
-git clone https://github.com/dsdgffgf/pentest-platform.git
-cd pentest-platform
+git clone https://github.com/dsdgffgf/new--apt-platform.git
+cd new--apt-platform
 ```
 
 ### 2. 配置环境变量
