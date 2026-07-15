@@ -51,13 +51,17 @@ const nodeList: { key: NodeName; label: string; desc: string }[] = [
 
 // ── WebSocket ────────────────────────────────────────────────────
 let ws: WebSocket | null = null
+let reconnectDelay = 1000
+const WS_RECONNECT_MAX = 30000
 
 function connect() {
   const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
-  ws = new WebSocket(`${protocol}//${location.host}/ws/logs/${taskId.value}`)
+  const token = localStorage.getItem('pentest_token') || ''
+  ws = new WebSocket(`${protocol}//${location.host}/ws/logs/${taskId.value}?token=${encodeURIComponent(token)}`)
 
   ws.onopen = () => {
     wsConnected.value = true
+    reconnectDelay = 1000
     appendLog('WebSocket 已连接', 'success')
   }
 
@@ -97,8 +101,9 @@ function connect() {
 
   ws.onclose = () => {
     wsConnected.value = false
-    appendLog('WebSocket 断开, 5秒后重连', 'error')
-    setTimeout(connect, 5000)
+    appendLog(`WebSocket 断开, ${Math.round(reconnectDelay / 1000)}秒后重连`, 'error')
+    setTimeout(connect, reconnectDelay)
+    reconnectDelay = Math.min(reconnectDelay * 2, WS_RECONNECT_MAX)
   }
 }
 

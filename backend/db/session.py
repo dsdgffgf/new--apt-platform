@@ -64,7 +64,9 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
 
 async def new_session() -> AsyncSession:
     """Create a standalone session (for background tasks outside request scope)."""
-    from sqlalchemy.ext.asyncio import async_sessionmaker
-    engine = get_engine()
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    return factory()
+    global _async_session_factory
+    if _async_session_factory is None:
+        from sqlalchemy.ext.asyncio import async_sessionmaker
+        engine = get_engine()
+        _async_session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    return _async_session_factory()

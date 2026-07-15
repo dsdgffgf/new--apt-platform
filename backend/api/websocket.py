@@ -27,12 +27,26 @@ Log event types (consumed by the frontend)
 """
 
 import asyncio
-from typing import Any, Dict, Set
+from typing import Any, Dict, Optional, Set
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query
 from loguru import logger
 
+from core.config import settings
+
 router = APIRouter()
+
+
+def _verify_ws_token(token: Optional[str]) -> bool:
+    """Validate a WebSocket token from query string against the whitelist."""
+    if settings.BYPASS_AUTH:
+        return True
+    whitelist = settings.auth_tokens
+    if not whitelist:
+        return False
+    if not token:
+        return False
+    return token in whitelist
 
 
 class ConnectionManager:
@@ -53,6 +67,8 @@ class ConnectionManager:
         """Accept a WebSocket and register it under *task_id*."""
         await ws.accept()
         self._connections.setdefault(task_id, set()).add(ws)
+        from core.metrics import ws_connections as _ws_conns
+        _ws_conns.inc()
         logger.info(
             f"[ws] client connected to task {task_id} "
             f"(total watchers: {len(self._connections[task_id])})"
@@ -64,6 +80,12 @@ class ConnectionManager:
         conns.discard(ws)
         if not conns:
             self._connections.pop(task_id, None)
+        from core.metrics import ws_connections as _ws_conns
+        _ws_conns.dec()
+        try:
+            asyncio.create_task(ws.close())
+        except Exception:
+            pass
         logger.debug(
             f"[ws] client disconnected from task {task_id} "
             f"(remaining: {len(conns)})"
@@ -75,6 +97,9 @@ class ConnectionManager:
 
         Disconnected clients are cleaned up silently.
         """
+        from core.metrics import ws_messages as _ws_msgs
+        _ws_msgs.labels(type=message.get("type", "unknown")).inc()
+
         conns = self._connections.get(task_id, set())
         if not conns:
             return
@@ -95,11 +120,19 @@ class ConnectionManager:
         """Accept a WebSocket and register it in the warroom pool."""
         await ws.accept()
         self._warroom_conns.add(ws)
+        from core.metrics import ws_connections as _ws_conns
+        _ws_conns.inc()
         logger.info(f"[ws] warroom client connected (total: {len(self._warroom_conns)})")
 
     def disconnect_warroom(self, ws: WebSocket) -> None:
         """Remove a warroom WebSocket from the pool."""
         self._warroom_conns.discard(ws)
+        from core.metrics import ws_connections as _ws_conns
+        _ws_conns.dec()
+        try:
+            asyncio.create_task(ws.close())
+        except Exception:
+            pass
         logger.debug(f"[ws] warroom client disconnected (remaining: {len(self._warroom_conns)})")
 
     async def broadcast_warroom(self, message: Dict[str, Any]) -> None:
@@ -131,7 +164,7 @@ manager = ConnectionManager()
 
 
 @router.websocket("/ws/logs/{task_id}")
-async def ws_logs(ws: WebSocket, task_id: str) -> None:
+async def ws_logs(ws: WebSocket, task_id: str, token: str = Query("")) -> None:
     """
     Subscribe to real-time logs for a pentest task.
 
@@ -145,7 +178,12 @@ async def ws_logs(ws: WebSocket, task_id: str) -> None:
         }
 
     The client may send ping/pong text frames to keep the connection alive.
+    Pass ?token= as a query parameter for authentication.
     """
+    if not _verify_ws_token(token):
+        await ws.close(code=4001, reason="Unauthorized: invalid or missing token")
+        return
+
     await manager.connect(task_id, ws)
 
     await ws.send_json({
@@ -167,7 +205,7 @@ async def ws_logs(ws: WebSocket, task_id: str) -> None:
 
 
 @router.websocket("/ws/warroom")
-async def ws_warroom(ws: WebSocket) -> None:
+async def ws_warroom(ws: WebSocket, token: str = Query("")) -> None:
     """
     Subscribe to the global warroom event stream.
 
@@ -182,7 +220,12 @@ async def ws_warroom(ws: WebSocket) -> None:
         }
 
     The client may send "ping" text frames; the server replies with "pong".
+    Pass ?token= as a query parameter for authentication.
     """
+    if not _verify_ws_token(token):
+        await ws.close(code=4001, reason="Unauthorized: invalid or missing token")
+        return
+
     await manager.connect_warroom(ws)
 
     await ws.send_json({

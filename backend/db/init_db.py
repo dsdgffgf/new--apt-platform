@@ -1,22 +1,30 @@
 """
-Database initialisation — creates all tables on application startup.
+Database initialisation — runs Alembic migrations on application startup.
 """
 
-from loguru import logger
-from sqlmodel import SQLModel
+from pathlib import Path
 
-from db.session import get_engine
+from alembic import command
+from alembic.config import Config
+from loguru import logger
 
 
 async def init_db() -> None:
     """
-    Create all tables defined in SQLModel metadata.
+    Run all pending Alembic migrations.
 
     Called during FastAPI ``lifespan`` startup.
-    Safe to call multiple times — ``create_all`` uses ``IF NOT EXISTS``.
+    The alembic.ini at the backend root plus migrations/env.py are
+    configured to read the database URL from the application config.
     """
-    engine = get_engine()
-    async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.create_all)
+    alembic_ini = Path(__file__).resolve().parent.parent / "alembic.ini"
+    if not alembic_ini.exists():
+        logger.warning("[db] alembic.ini not found — skipping migrations")
+        return
 
-    logger.success("[db] all tables created / verified")
+    cfg = Config(str(alembic_ini))
+    # Prevent alembic from reading its own sqlalchemy.url; env.py sets it
+    cfg.set_main_option("sqlalchemy.url", "")
+    command.upgrade(cfg, "head")
+
+    logger.success("[db] migrations applied (head)")

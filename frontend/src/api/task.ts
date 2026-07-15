@@ -40,6 +40,11 @@ export interface VulnInfo {
   description: string
   exploit_available: boolean
   poc_stdout: string
+  cvss_score: number | null
+  cvss_severity: string | null
+  exploit_maturity: string | null
+  affected_versions: string | null
+  fix_references: string | null
 }
 
 export interface PhishingInfo {
@@ -74,12 +79,17 @@ export interface TaskSummary {
   task_id: string
   status: string
   phase: string
+  target: string
+  task_mode: string
+  iteration: number
+  error_count: number
   created_at: string
   updated_at: string
 }
 
 export interface TaskStartPayload {
   target_info: Record<string, any>
+  task_mode?: string
   max_iterations?: number
   max_errors?: number
 }
@@ -89,6 +99,7 @@ export interface PDFRequest {
   topo_image?: string
   include_topo?: boolean
   include_logs?: boolean
+  compliance_framework?: string
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
@@ -160,6 +171,24 @@ export async function validateTarget(target: string): Promise<TargetValidation> 
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify({ target }),
+  })
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  return res.json()
+}
+
+export interface CVESearchResult {
+  cve_id: string
+  cvss_score: number
+  cvss_severity: string
+  description: string
+  exploit_maturity: string
+  fix_references: string[]
+  published_date: string
+}
+
+export async function searchCVE(query: string): Promise<CVESearchResult[]> {
+  const res = await fetch(`/api/v1/targets/cve/search?q=${encodeURIComponent(query)}`, {
+    headers: authHeaders(),
   })
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   return res.json()

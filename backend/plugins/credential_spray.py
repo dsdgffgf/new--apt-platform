@@ -20,6 +20,7 @@ import asyncio
 import itertools
 import platform
 import re
+import subprocess
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, ClassVar, Dict, List, Optional
@@ -84,8 +85,9 @@ class PasswordDictGenerator:
         )
     """
 
-    # Top-50 weak passwords (sourced from public breach corpora)
+    # Top-500+ weak passwords (sourced from RockYou, SecLists, breach corpora)
     COMMON_PASSWORDS: ClassVar[List[str]] = [
+        # Top 50 — highest hit-rate in real engagements
         "admin", "password", "123456", "12345678", "qwerty", "abc123",
         "monkey", "1234567", "letmein", "trustno1", "dragon", "baseball",
         "iloveyou", "master", "sunshine", "welcome", "shadow", "ashley",
@@ -95,7 +97,178 @@ class PasswordDictGenerator:
         "changeme", "secret", "qwerty123", "123123", "1234567890",
         "1q2w3e4r", "qazwsx", "!@#$%^&*", "zaq12wsx", "qwe123",
         "temp123", "temp", "backup", "server", "cisco",
+        # Extended top 200
+        "123456789", "12345678", "12345", "111111", "1234567",
+        "1234567890", "0", "000000", "qwertyuiop",
+        "1qaz2wsx", "password123", "qwerty1", "qwerty12345",
+        "admin123", "admin1", "administrator123",
+        "welcome1", "welcome123", "letmein1", "letmein123",
+        "passw0rd", "pass123", "Passw0rd!", "P@ssword", "P@55w0rd",
+        "abc123456", "123abc", "11111111", "121212", "123123123",
+        "123321", "666666", "7777777", "888888", "88888888",
+        "987654321", "987654", "qweasdzxc", "qwe123456",
+        "1q2w3e4r5t", "1q2w3e4r5t6y", "qwerty123456",
+        "asd123", "asdf1234", "asdfgh123", "zxcvbn123",
+        "hello", "hello123", "hello1", "charlie", "charlie123",
+        "computer", "internet", "password.", "password!",
+        "batman", "superman", "spiderman",
+        "starwars", "harrypotter", "twilight",
+        "hunter", "hunter1", "hunter2", "killer", "killer123",
+        "fuckyou", "fuckyou1", "biteme", "asshole", "asshole1",
+        "princess", "princess1", "angel", "angel1", "babygirl",
+        "lovely", "lovely1", "iloveyou1", "iloveyou2",
+        "freedom", "freedom1", "america", "england",
+        "thomas", "andrew", "joshua", "charlie", "william",
+        "george", "daniel", "jessica", "jennifer", "amanda",
+        "nicole", "chelsea", "elizabeth", "matthew",
+        "soccer", "baseball1", "football1", "hockey",
+        "lakers", "yankees", "cowboys", "steelers",
+        "access", "access123", "oracle", "oracle123",
+        "demo", "demo123", "demo1", "training", "training123",
+        "dev", "dev123", "dev1", "devops", "devops123",
+        "stage", "staging", "prod", "production",
+        "sysadmin", "sysadmin123", "operator", "operator123",
+        "cisco123", "juniper", "juniper123", "netgear",
+        "linksys", "dlink", "tplink",
+        # Chinese common passwords
+        "admin888", "admin666", "admin@123", "admin@888",
+        "Admin@123", "Admin@888", "Admin#123",
+        "woaini", "woaini1314", "woaini520",
+        "5201314", "1314520", "520520", "1314521",
+        "a123456", "a123456789", "abc123456789",
+        "qq123456", "QQ123456",
+        "taobao", "taobao123", "weixin", "weixin123",
+        "alipay", "alipay123", "baidu", "baidu123",
+        "China123", "China@123", "china123",
+        "Passw0rd!", "Password@123", "test@123", "Test@123",
+        "Ceshi123", "ceshi123", "ceshi@123",
+        "wang123", "zhang123", "li123", "zhao123",
+        "wang123456", "adminwang", "adminli", "adminzhang",
+        "shanghai", "beijing", "shenzhen", "guangzhou",
+        "123456@qq", "123456@163", "123456789@qq",
+        "woaibeijing", "woaizhongguo",
+        "ilovechina", "我爱中国", "admin我爱",
+        "mimade", "mima123", "mima123456",
+        "yonghu", "yonghu123", "superuser", "superuser123",
+        "guanliyuan", "guanli", "guanli123",
+        "xitong", "xitong123", "anquan", "anquan123",
+        "shujuku", "shujuku123", "fuwuqi", "fuwuqi123",
+        "sheji", "sheji123", "gongchengshi",
+        "zabbix", "zabbix123", "nagios", "nagios123",
+        "elastic", "elastic123", "kibana", "kibana123",
+        "hadoop", "hadoop123", "spark", "spark123",
+        "docker", "docker123", "kubernetes", "k8s123",
+        "gitlab", "gitlab123", "jenkins123",
+        "mysql", "mysql123", "postgres", "postgres123",
+        "mongodb", "mongodb123", "redis", "redis123",
+        "nginx", "nginx123", "apache", "apache123",
+        "tomcat", "tomcat123", "weblogic", "weblogic123",
+        "websphere", "jboss", "jboss123", "wildfly",
+        # Protocol-specific factory defaults
+        "calvin", "secret", "SNMP", "private",
+        "default", "system", "security",
+        "cisco", "router", "switch",
+        "enable", "telnet", "console",
+        "setup", "initial", "factory",
+        "sa", "sys", "system", "manager", "dba",
+        "netscreen", "fortinet", "fortigate",
+        "polycom", "avaya", "vodafone", "samsung",
+        "vmware", "vmware123", "xen", "hyperv",
+        "nutanix", "nutanix/4u", "Prisma123",
+        "solarwinds123", "symantec", "mcafee",
+        "splunk", "splunk123",
+        "dell", "dell123", "hp123", "ibm123",
+        "lenovo", "lenovo123", "asus", "asus123",
+        "raspberry", "pi", "raspberrypi",
+        "alpine", "ubuntu", "debian", "centos", "fedora",
+        "redhat", "suse", "kali",
+        "securosis", "paloalto", "checkpoint",
+        "fireeye", "crowdstrike", "carbonblack",
+        "sentinel", "defender", "antivirus",
+        "backuppc", "backuppc123", "veeam", "veeam123",
+        "webmaster", "webadmin", "siteadmin",
+        "postmaster", "hostmaster", "noreply",
+        "info", "support", "sales", "office",
+        "monitor", "monitor123", "sensor", "sensor123",
+        "upload", "upload123", "ftp", "ftp123",
+        "anonymous", "ftpuser", "ftptest",
+        "scanner", "scanner123", "agent", "agent123",
+        "adm", "adm123", "adm1", "rooter", "root123",
+        "rootadmin", "tooradmin", "r00t", "r00t123",
+        "4dm1n", "4dm1n123", "@dm1n", "@dm1n123",
+        "adm1n", "adm1n123", "r0ot", "r0ot123",
     ]
+
+    INDUSTRY_TEMPLATES: ClassVar[Dict[str, List[str]]] = {
+        "finance": [
+            "Finance", "Bank", "Trading", "SWIFT", "Bloomberg", "Reuters",
+            "Fintech", "Payment", "Wire", "ACH", "SEPA", "FIXProtocol",
+            "Nasdaq", "NYSE", "LSE", "HKEX", "SSE", "SZSE",
+            "Futures", "Options", "Derivatives", "FX", "Forex",
+            "Custody", "Clearing", "Settlement", "Ledger",
+            "Compliance", "KYC", "AML", "FATCA", "MiFID",
+            "Aladdin", "SimCorp", "Calypso", "Murex", "Summit",
+            "Kondor", "WallStreet", "BloombergTerminal",
+            "fin", "bank", "trading", "swift", "pay", "wire",
+        ],
+        "healthcare": [
+            "Med", "Health", "Patient", "HIPAA", "EMR", "EHR",
+            "Pharma", "Clinic", "Hospital", "Doctor", "Nurse",
+            "Medical", "Surgery", "Radiology", "Pathology",
+            "Oncology", "Cardiology", "Neurology", "Pediatrics",
+            "Pharmacy", "Prescription", "Dispense", "Drug",
+            "Epic", "EpicCare", "Cerner", "Meditech", "AllScripts",
+            "PACS", "DICOM", "HL7", "FHIR", "RIS",
+            "med", "health", "patient", "rx", "drug",
+        ],
+        "gov": [
+            "Gov", "State", "Federal", "Classified", "TopSecret",
+            "Confidential", "SecretClear", "SCI", "NOFORN",
+            "Intelligence", "Defense", "Military", "Army", "Navy",
+            "AirForce", "Marines", "CoastGuard", "NationalGuard",
+            "Homeland", "FEMA", "CIA", "FBI", "NSA", "DHS",
+            "Diplomat", "Embassy", "Consulate", "Passport",
+            "Election", "Vote", "Ballot", "Citizen",
+            "gov", "state", "federal", "classified",
+        ],
+        "manufacturing": [
+            "Factory", "SCADA", "PLC", "OT", "MES", "CNC",
+            "Robot", "Automation", "Conveyor", "Assembly",
+            "Production", "Manufacturing", "Industrial",
+            "Siemens", "Rockwell", "AB", "AllenBradley",
+            "Mitsubishi", "Omron", "Schneider", "FANUC",
+            "Modbus", "Profinet", "EtherNetIP", "OPCUA",
+            "Line1", "Line2", "Line3", "Cell1", "Cell2",
+            "factory", "plant", "line", "cell", "station",
+        ],
+    }
+
+    PROTOCOL_DEFAULTS: ClassVar[Dict[str, List[str]]] = {
+        "ssh": [
+            "root", "admin", "ubuntu", "centos", "debian", "ec2-user",
+            "fedora", "rocky", "almalinux", "opensuse", "arch",
+            "pi", "orangepi", "bananapi", "nanopi",
+            "git", "jenkins", "deploy", "www", "www-data",
+            "postgres", "mysql", "oracle", "redis", "mongodb",
+            "docker", "lxc", "incus", "podman",
+            "vagrant", "packer", "terraform", "ansible",
+            "ftpuser", "ftptest", "anonymous",
+            "backup", "restore", "sync",
+            "monitor", "nagios", "zabbix", "splunk",
+            "dev", "dev1", "devops", "cicd", "pipeline",
+            "test", "tester", "tester1", "qa", "staging",
+        ],
+        "rdp": [
+            "Administrator", "admin", "user", "guest",
+            "Admin", "User", "RDPUser", "RDUser",
+            "RemoteUser", "RemoteAdmin", "TerminalServer",
+        ],
+        "mysql": [
+            "root", "admin", "mysql", "test", "user",
+            "dbadmin", "dba", "database", "web", "app",
+            "backup", "repl", "replication", "readonly",
+        ],
+    }
 
     SEASONS: ClassVar[List[str]] = [
         "Spring", "Summer", "Autumn", "Winter",
@@ -237,6 +410,39 @@ class PasswordDictGenerator:
             "qweasdzxc", "zxcvasdf",
         ]
 
+    @staticmethod
+    def generate_contextual(
+        protocol: str = "",
+        industry: str = "",
+        company: str = "",
+        usernames: List[str] | None = None,
+        keywords: List[str] | None = None,
+        year: int | None = None,
+        include_common: bool = True,
+    ) -> List[str]:
+        """Generate a dictionary enriched with protocol + industry context.
+
+        Merges the base generator with protocol-specific usernames/passwords
+        and industry keyword templates.
+        """
+        usernames = list(usernames or [])
+        keywords = list(keywords or [])
+
+        # Merge protocol defaults
+        proto_defaults = PasswordDictGenerator.PROTOCOL_DEFAULTS.get(protocol.lower(), [])
+        usernames.extend(proto_defaults)
+
+        # Merge industry keywords
+        industry_templates = PasswordDictGenerator.INDUSTRY_TEMPLATES.get(industry.lower(), [])
+        keywords.extend(industry_templates)
+
+        return PasswordDictGenerator.generate(
+            company=company,
+            usernames=usernames,
+            keywords=keywords,
+            year=year,
+            include_common=include_common,
+        )
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Protocol sprayers
@@ -335,14 +541,22 @@ class _RDPSprayer:
         ]
 
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=timeout + 5,
-            )
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, stderr = await asyncio.wait_for(
+                    proc.communicate(), timeout=timeout + 5,
+                )
+            except NotImplementedError:
+                loop = asyncio.get_running_loop()
+                proc = await loop.run_in_executor(
+                    None,
+                    lambda: subprocess.run(cmd, capture_output=True, timeout=timeout + 5),
+                )
+                stdout, stderr = proc.stdout, proc.stderr
         except FileNotFoundError:
             duration = (asyncio.get_event_loop().time() - t0) * 1000
             return SprayResult(
@@ -352,6 +566,13 @@ class _RDPSprayer:
                 duration_ms=duration,
             )
         except asyncio.TimeoutError:
+            duration = (asyncio.get_event_loop().time() - t0) * 1000
+            return SprayResult(
+                protocol="rdp", target=host, port=port,
+                username=username, password=password,
+                error=f"RDP timeout ({timeout}s)", duration_ms=duration,
+            )
+        except subprocess.TimeoutExpired:
             duration = (asyncio.get_event_loop().time() - t0) * 1000
             return SprayResult(
                 protocol="rdp", target=host, port=port,

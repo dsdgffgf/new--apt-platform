@@ -11,6 +11,7 @@ metacharacters are rejected before ``create_subprocess_exec`` is called.
 import asyncio
 import ipaddress
 import re
+import subprocess
 import xml.etree.ElementTree as ET
 from typing import Any, ClassVar, Dict, List, Set
 
@@ -146,9 +147,13 @@ class NmapTool(BaseSecurityTool):
 
         cmd = ["nmap"]
 
-        # scan type
-        scan_type = params.get("scan_type", "-sS")
-        cmd.append(scan_type)
+        # scan type — LLM sometimes packs multiple flags into one string.
+        # -sS requires raw sockets (root); replace with -sT which works unprivileged.
+        scan_type = params.get("scan_type", "-sT")
+        raw = scan_type.split()
+        sanitized = ["-sT" if p == "-sS" else p for p in raw]
+        for part in sanitized:
+            cmd.append(part)
 
         # version detection
         if params.get("version_detection", True) and "-sV" not in cmd:
@@ -165,9 +170,9 @@ class NmapTool(BaseSecurityTool):
         elif params.get("top_ports"):
             cmd.extend(["--top-ports", str(params["top_ports"])])
 
-        # OS detection
-        if params.get("os_detection"):
-            cmd.append("-O")
+        # OS detection — requires raw sockets (root), skip to avoid dnet errors
+        # if params.get("os_detection"):
+        #     cmd.append("-O")
 
         # skip host discovery
         if params.get("skip_ping"):
@@ -204,14 +209,24 @@ class NmapTool(BaseSecurityTool):
 
         # ── spawn ────────────────────────────────────────────────────
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=params.get("timeout", 300)
-            )
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, stderr = await asyncio.wait_for(
+                    proc.communicate(), timeout=params.get("timeout", 300)
+                )
+            except NotImplementedError:
+                # Windows ProactorEventLoop doesn't support subprocesses —
+                # fall back to sync subprocess via run_in_executor.
+                loop = asyncio.get_running_loop()
+                proc = await loop.run_in_executor(
+                    None,
+                    lambda: subprocess.run(cmd, capture_output=True, timeout=params.get("timeout", 300)),
+                )
+                stdout, stderr = proc.stdout, proc.stderr
         except FileNotFoundError:
             return ToolResult(
                 success=False,
@@ -220,6 +235,13 @@ class NmapTool(BaseSecurityTool):
                 error="nmap binary not found on PATH — install nmap first",
             )
         except asyncio.TimeoutError:
+            return ToolResult(
+                success=False,
+                tool_name=self.tool_name,
+                target=target,
+                error=f"nmap timed out after {params.get('timeout', 300)}s",
+            )
+        except subprocess.TimeoutExpired:
             return ToolResult(
                 success=False,
                 tool_name=self.tool_name,

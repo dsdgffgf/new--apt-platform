@@ -6,7 +6,11 @@ import {
 } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { FormInstance, FormRules } from 'element-plus'
-import { saveLLMSettings as saveLLM, fetchSettings as fetchLLMSettings, testLatency as testLLMLatency } from '@/api/settings'
+import {
+  saveLLMSettings as saveLLM, fetchSettings as fetchLLMSettings, testLatency as testLLMLatency,
+  listUsers, createUser, deactivateUser, listTokens, createToken, revokeToken,
+} from '@/api/settings'
+import type { UserInfo, TokenInfo, TokenCreated } from '@/api/settings'
 
 // ── Types ─────────────────────────────────────────────────────────
 interface LLMSettings {
@@ -151,6 +155,86 @@ async function removeToken(row: { id: number; token: string }) {
   if (idx !== -1) { whitelist.splice(idx, 1); saveWhitelist(); ElMessage.success('Token 已移除') }
 }
 
+// ── RBAC state ────────────────────────────────────────────────────
+const users = ref<UserInfo[]>([])
+const tokens = ref<TokenInfo[]>([])
+const newUsername = ref('')
+const newUserRole = ref('operator')
+const newTokenName = ref('')
+const createdToken = ref<TokenCreated | null>(null)
+const rbacLoading = ref(false)
+const rbacEnabled = ref(false)
+
+async function fetchUsers() {
+  try {
+    users.value = await listUsers()
+    rbacEnabled.value = true
+  } catch {
+    rbacEnabled.value = false
+  }
+}
+
+async function fetchTokens() {
+  try { tokens.value = await listTokens() } catch { /* RBAC not enabled */ }
+}
+
+async function addUser() {
+  if (!newUsername.value.trim()) { ElMessage.warning('请输入用户名'); return }
+  rbacLoading.value = true
+  try {
+    await createUser({ username: newUsername.value.trim(), role: newUserRole.value })
+    ElMessage.success(`用户 ${newUsername.value} 已创建`)
+    newUsername.value = ''
+    await fetchUsers()
+  } catch (e: any) {
+    ElMessage.error(e.message || '创建用户失败')
+  } finally { rbacLoading.value = false }
+}
+
+async function removeUser(userId: string) {
+  try {
+    await ElMessageBox.confirm('确认禁用该用户？', '确认操作', { type: 'warning' })
+  } catch { return }
+  try {
+    await deactivateUser(userId)
+    ElMessage.success('用户已禁用')
+    await fetchUsers()
+  } catch (e: any) {
+    ElMessage.error(e.message || '操作失败')
+  }
+}
+
+async function addRbacToken() {
+  if (!newTokenName.value.trim()) { ElMessage.warning('请输入令牌名称'); return }
+  rbacLoading.value = true
+  try {
+    const result = await createToken(newTokenName.value.trim())
+    createdToken.value = result
+    ElMessage.success('令牌已创建 — 请立即复制，仅显示一次')
+    newTokenName.value = ''
+    await fetchTokens()
+  } catch (e: any) {
+    ElMessage.error(e.message || '创建令牌失败')
+  } finally { rbacLoading.value = false }
+}
+
+async function removeRbacToken(tokenId: number) {
+  try {
+    await ElMessageBox.confirm('确认撤销该令牌？', '确认操作', { type: 'warning' })
+  } catch { return }
+  try {
+    await revokeToken(tokenId)
+    ElMessage.success('令牌已撤销')
+    await fetchTokens()
+  } catch (e: any) {
+    ElMessage.error(e.message || '操作失败')
+  }
+}
+
+const roleTagType = (role: string) => {
+  return role === 'admin' ? 'danger' : role === 'operator' ? 'warning' : 'info'
+}
+
 // ── Lifecycle ─────────────────────────────────────────────────────
 onMounted(() => {
   fetchSettings()
@@ -160,6 +244,8 @@ onMounted(() => {
   if (savedWl) {
     try { JSON.parse(savedWl).forEach((t: string) => whitelist.push({ id: nextWhitelistId++, token: t })) } catch { /* ignore */ }
   }
+  fetchUsers()
+  fetchTokens()
 })
 </script>
 
@@ -368,6 +454,114 @@ onMounted(() => {
           <div class="env-preview">
             <div class="form-hint" style="margin-bottom:6px;">对应 .env 配置</div>
             <code class="env-code">AUTH_WHITELIST={{ whitelist.map(w => w.token).join(',') || '(empty)' }}</code>
+          </div>
+        </div>
+      </el-tab-pane>
+
+      <!-- ═══════════ 用户与令牌 (RBAC) ═══════════ -->
+      <el-tab-pane name="rbac">
+        <template #label>
+          <span class="tab-label"><el-icon><Lock /></el-icon>用户与令牌管理</span>
+        </template>
+
+        <div class="tab-content">
+          <div v-if="rbacEnabled">
+            <!-- ── 用户管理 ──────────────────────────────── -->
+            <el-card shadow="never" class="st-card">
+              <template #header>
+                <div class="card-hdr-between">
+                  <span>用户列表 ({{ users.length }})</span>
+                  <div style="display: flex; gap: 8px;">
+                    <el-select v-model="newUserRole" size="small" style="width: 100px;">
+                      <el-option label="管理员" value="admin" />
+                      <el-option label="操作员" value="operator" />
+                      <el-option label="观察者" value="viewer" />
+                    </el-select>
+                    <el-input v-model="newUsername" placeholder="用户名" size="small" style="width: 140px;" @keyup.enter="addUser" />
+                    <el-button type="primary" size="small" :loading="rbacLoading" :disabled="!newUsername.trim()" @click="addUser">
+                      创建用户
+                    </el-button>
+                  </div>
+                </div>
+              </template>
+              <el-table v-if="users.length" :data="users" stripe size="small">
+                <el-table-column prop="username" label="用户名" min-width="120" />
+                <el-table-column label="角色" width="100">
+                  <template #default="{ row }">
+                    <el-tag :type="roleTagType(row.role)" size="small">{{ row.role }}</el-tag>
+                  </template>
+                </el-table-column>
+                <el-table-column label="状态" width="80">
+                  <template #default="{ row }">
+                    <el-tag :type="row.active ? 'success' : 'info'" size="small">{{ row.active ? '启用' : '禁用' }}</el-tag>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="created_at" label="创建时间" width="180">
+                  <template #default="{ row }">{{ row.created_at?.slice(0, 19) }}</template>
+                </el-table-column>
+                <el-table-column label="操作" width="80" align="center">
+                  <template #default="{ row }">
+                    <el-button type="danger" size="small" text :disabled="!row.active" @click="removeUser(row.id)">禁用</el-button>
+                  </template>
+                </el-table-column>
+              </el-table>
+              <div v-else class="empty-tab"><span>暂无用户</span></div>
+            </el-card>
+
+            <!-- ── 令牌管理 ──────────────────────────────── -->
+            <el-card shadow="never" class="st-card">
+              <template #header>
+                <div class="card-hdr-between">
+                  <span>个人访问令牌 ({{ tokens.length }})</span>
+                  <div style="display: flex; gap: 8px;">
+                    <el-input v-model="newTokenName" placeholder="令牌名称" size="small" style="width: 160px;" @keyup.enter="addRbacToken" />
+                    <el-button type="primary" size="small" :loading="rbacLoading" :disabled="!newTokenName.trim()" @click="addRbacToken">
+                      创建令牌
+                    </el-button>
+                  </div>
+                </div>
+              </template>
+
+              <!-- 新建令牌展示 -->
+              <div v-if="createdToken" class="warn-banner" style="margin-bottom: 12px; background: rgba(103,194,58,0.05); border-color: rgba(103,194,58,0.25);">
+                <el-icon :size="18" color="#67C23A"><CircleCheckFilled /></el-icon>
+                <div>
+                  <div class="warn-title" style="color: #67C23A;">令牌已创建 — 请立即复制保存</div>
+                  <div class="warn-text">
+                    <code style="color: #67C23A; font-size: 13px; word-break: break-all;">{{ createdToken.token }}</code>
+                    <br /><span style="color: #F56C6C;">此令牌仅显示一次，关闭后将无法恢复。</span>
+                  </div>
+                </div>
+              </div>
+
+              <el-table v-if="tokens.length" :data="tokens" stripe size="small">
+                <el-table-column prop="name" label="名称" min-width="140" />
+                <el-table-column label="前缀" width="120">
+                  <template #default="{ row }"><code class="mono">{{ row.token_prefix }}...</code></template>
+                </el-table-column>
+                <el-table-column label="最后使用" width="180">
+                  <template #default="{ row }">{{ row.last_used_at?.slice(0, 19) || '从未使用' }}</template>
+                </el-table-column>
+                <el-table-column prop="created_at" label="创建时间" width="180">
+                  <template #default="{ row }">{{ row.created_at?.slice(0, 19) }}</template>
+                </el-table-column>
+                <el-table-column label="操作" width="80" align="center">
+                  <template #default="{ row }">
+                    <el-button type="danger" size="small" text :icon="Delete" @click="removeRbacToken(row.id)">撤销</el-button>
+                  </template>
+                </el-table-column>
+              </el-table>
+              <div v-else class="empty-tab"><span>暂无令牌，创建一个以开始使用</span></div>
+            </el-card>
+          </div>
+          <div v-else class="warn-banner">
+            <el-icon :size="18" color="#909399"><WarningFilled /></el-icon>
+            <div>
+              <div class="warn-title">RBAC 未启用</div>
+              <div class="warn-text">
+                多租户 RBAC 当前未启用。在 .env 中设置 <code>RBAC_ENABLED=true</code> 并重启后端以启用用户与令牌管理。
+              </div>
+            </div>
           </div>
         </div>
       </el-tab-pane>

@@ -3,7 +3,7 @@ import { ref, computed } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import {
   Fold, Expand, HomeFilled, List, DataBoard,
-  Collection, Document, Setting, UserFilled, ArrowDown,
+  Collection, Setting, UserFilled, ArrowDown,
 } from '@element-plus/icons-vue'
 
 const router = useRouter()
@@ -27,7 +27,6 @@ const menuItems: MenuItem[] = [
   { path: '/tasks',     title: '任务大厅',     icon: List },
   { path: '/warroom',   title: '作战室',       icon: DataBoard },
   { path: '/arsenal',   title: '战果数据中心', icon: Collection },
-  { path: '/report',    title: '报告导出',     icon: Document },
   { path: '/settings',  title: '系统设置',     icon: Setting },
 ]
 
@@ -49,8 +48,15 @@ const breadcrumbs = computed(() => {
 })
 
 // ── 用户下拉 ────────────────────────────────────────────────────────
-function onCommand(cmd: string) {
+async function onCommand(cmd: string) {
   if (cmd === 'logout') {
+    try {
+      const { listTokens, revokeToken } = await import('@/api/settings')
+      const tokens = await listTokens()
+      for (const t of tokens) {
+        try { await revokeToken(t.id) } catch { /* best-effort */ }
+      }
+    } catch { /* RBAC may not be enabled */ }
     localStorage.removeItem('pentest_token')
     location.reload()
   }
@@ -124,8 +130,7 @@ function onCommand(cmd: string) {
             </span>
             <template #dropdown>
               <el-dropdown-menu>
-                <el-dropdown-item command="profile">个人中心</el-dropdown-item>
-                <el-dropdown-item command="logout" divided>退出登录</el-dropdown-item>
+                <el-dropdown-item command="logout">退出登录</el-dropdown-item>
               </el-dropdown-menu>
             </template>
           </el-dropdown>

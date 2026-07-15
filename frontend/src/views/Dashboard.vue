@@ -1,59 +1,100 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, nextTick } from 'vue'
 import * as echarts from 'echarts/core'
-import { LineChart, PieChart } from 'echarts/charts'
+import { BarChart, PieChart } from 'echarts/charts'
 import { TitleComponent, TooltipComponent, LegendComponent, GridComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import { Promotion, List, WarningFilled, Key } from '@element-plus/icons-vue'
-import { listTasks } from '@/api/task'
+import { fetchWarRoomOverview } from '@/api/warroom'
+import type { WarRoomOverview } from '@/api/warroom'
 
-echarts.use([LineChart, PieChart, TitleComponent, TooltipComponent, LegendComponent, GridComponent, CanvasRenderer])
+echarts.use([BarChart, PieChart, TitleComponent, TooltipComponent, LegendComponent, GridComponent, CanvasRenderer])
 
-// ── Stat counters ─────────────────────────────────────────────────
+const overview = ref<WarRoomOverview | null>(null)
 const taskCount = ref(0)
 const assetCount = ref(0)
 const vulnCount = ref(0)
 const credCount = ref(0)
+const dataError = ref(false)
 
-// ── ECharts instances ─────────────────────────────────────────────
-const trendChartRef = ref<HTMLDivElement>()
-const pieChartRef  = ref<HTMLDivElement>()
+const barChartRef = ref<HTMLDivElement>()
+const pieChartRef = ref<HTMLDivElement>()
+let barChart: echarts.ECharts | null = null
+let pieChart: echarts.ECharts | null = null
 
 onMounted(async () => {
   try {
-    const tasks = await listTasks()
-    taskCount.value = tasks.length
-  } catch { /* ignore */ }
-
-  initTrendChart()
-  initPieChart()
+    overview.value = await fetchWarRoomOverview()
+    const o = overview.value!
+    taskCount.value = o.active_task_count + o.total_completed
+    assetCount.value = o.total_hosts_discovered
+    vulnCount.value  = o.total_vulns_found
+    credCount.value  = o.total_credentials_obtained
+    dataError.value = false
+  } catch {
+    dataError.value = true
+    taskCount.value = 0
+    assetCount.value = 0
+    vulnCount.value  = 0
+    credCount.value  = 0
+  }
+  await nextTick()
+  initCharts()
 })
 
-function initTrendChart() {
-  if (!trendChartRef.value) return
-  const chart = echarts.init(trendChartRef.value)
-  chart.setOption({
+function initCharts() {
+  initBarChart()
+  initPieChart()
+}
+
+function initBarChart() {
+  if (!barChartRef.value) return
+  barChart = echarts.init(barChartRef.value)
+
+  const o = overview.value
+  const running = o?.active_task_count ?? 0
+  const completed = o?.total_completed ?? 0
+  const totalFromOverview = running + completed
+  const actualTotal = taskCount.value
+  const failed = Math.max(0, actualTotal - totalFromOverview)
+
+  barChart.setOption({
     tooltip: { trigger: 'axis' },
     grid: { left: '3%', right: '4%', bottom: '3%', containLabel: true },
-    xAxis: { type: 'category', data: ['06-05','06-06','06-07','06-08','06-09','06-10','06-11'], axisLine: { lineStyle: { color: '#dcdfe6' } }, axisLabel: { color: '#909399' } },
-    yAxis: { type: 'value', splitLine: { lineStyle: { color: '#ebeef5' } }, axisLabel: { color: '#909399' } },
+    xAxis: {
+      type: 'category',
+      data: ['运行中', '已完成', '失败/取消'],
+      axisLine: { lineStyle: { color: '#dcdfe6' } },
+      axisLabel: { color: '#909399' },
+    },
+    yAxis: {
+      type: 'value',
+      splitLine: { lineStyle: { color: '#ebeef5' } },
+      axisLabel: { color: '#909399' },
+      minInterval: 1,
+    },
     series: [{
-      name: '任务数', type: 'line', smooth: true,
-      data: [2, 5, 3, 8, 4, 6, 7],
-      itemStyle: { color: '#409EFF' },
-      lineStyle: { width: 2 },
-      areaStyle: { color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-        { offset: 0, color: 'rgba(64,158,255,0.25)' },
-        { offset: 1, color: 'rgba(64,158,255,0.02)' },
-      ])},
+      name: '任务数', type: 'bar',
+      data: [
+        { value: running, itemStyle: { color: '#409EFF' } },
+        { value: completed, itemStyle: { color: '#67C23A' } },
+        { value: failed, itemStyle: { color: '#F56C6C' } },
+      ],
+      barWidth: '40%',
     }],
   })
 }
 
 function initPieChart() {
   if (!pieChartRef.value) return
-  const chart = echarts.init(pieChartRef.value)
-  chart.setOption({
+  pieChart = echarts.init(pieChartRef.value)
+
+  const o = overview.value
+  const critical = o?.total_critical_vulns ?? 0
+  const total = o?.total_vulns_found ?? 0
+  const nonCritical = Math.max(0, total - critical)
+
+  pieChart.setOption({
     tooltip: { trigger: 'item' },
     legend: { bottom: 0, textStyle: { color: '#606266' } },
     series: [{
@@ -61,10 +102,8 @@ function initPieChart() {
       label: { show: false },
       emphasis: { label: { show: true, fontWeight: 'bold' } },
       data: [
-        { value: 3, name: '严重', itemStyle: { color: '#F56C6C' } },
-        { value: 8, name: '高危', itemStyle: { color: '#E6A23C' } },
-        { value: 15, name: '中危', itemStyle: { color: '#409EFF' } },
-        { value: 22, name: '低危', itemStyle: { color: '#909399' } },
+        { value: critical, name: '严重', itemStyle: { color: '#F56C6C' } },
+        { value: nonCritical, name: '其他', itemStyle: { color: '#E6A23C' } },
       ],
     }],
   })
@@ -73,7 +112,21 @@ function initPieChart() {
 
 <template>
   <div class="dashboard">
-    <!-- ═══════════ 统计卡片 ═══════════ -->
+    <!-- Data error banner -->
+    <el-alert
+      v-if="dataError"
+      title="无法连接到后端服务"
+      type="warning"
+      :closable="false"
+      show-icon
+      style="margin-bottom: 12px;"
+    >
+      <template #default>
+        作战室数据 API 不可用，仪表盘统计数据可能不准确。请检查后端服务是否正常运行。
+      </template>
+    </el-alert>
+
+    <!-- Stat cards -->
     <el-row :gutter="16" class="stat-row">
       <el-col :span="6">
         <el-card shadow="never" class="stat-card">
@@ -129,15 +182,15 @@ function initPieChart() {
       </el-col>
     </el-row>
 
-    <!-- ═══════════ 图表区 ═══════════ -->
+    <!-- Charts -->
     <el-row :gutter="16" style="margin-top: 16px;">
       <el-col :span="12">
-        <el-card shadow="never" header="近7天任务趋势">
-          <div ref="trendChartRef" style="height: 320px;" />
+        <el-card shadow="never" header="任务状态分布">
+          <div ref="barChartRef" style="height: 320px;" />
         </el-card>
       </el-col>
       <el-col :span="12">
-        <el-card shadow="never" header="漏洞危害等级分布">
+        <el-card shadow="never" header="漏洞严重度分布">
           <div ref="pieChartRef" style="height: 320px;" />
         </el-card>
       </el-col>

@@ -9,9 +9,11 @@ DELETE /api/v1/tasks/{task_id}          — cancel a running task
 """
 
 import asyncio
+import hashlib
 import io
 import json
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
@@ -28,7 +30,8 @@ from agents.state import create_initial_state
 from agents.graph import pentest_graph
 from api.websocket import manager as ws_manager
 from core.config import settings
-from db.models import Asset, Credential, Task, Vulnerability
+from core.metrics import active_tasks, task_duration, tasks_total
+from db.models import Asset, Credential, Task, User, Vulnerability
 from db.session import get_session, new_session
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -38,10 +41,24 @@ from db.session import get_session, new_session
 security = HTTPBearer(auto_error=False)
 
 
+def _hash_token(token: str) -> str:
+    """Hash a bearer token with PBKDF2-HMAC-SHA256 (100k iterations)."""
+    salt = (settings.SECRET_KEY or "pentest-default-salt").encode()
+    return hashlib.pbkdf2_hmac("sha256", token.encode(), salt, 100_000).hex()
+
+
+@dataclass
+class UserContext:
+    token: str
+    user_id: str = ""
+    tenant_id: str = ""
+    role: str = "operator"
+
+
 async def verify_auth(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
 ) -> str:
-    """Reject requests whose Bearer token is not in the whitelist."""
+    """Reject requests whose Bearer token is not in the whitelist (legacy mode)."""
     if settings.BYPASS_AUTH:
         return credentials.credentials if credentials else "bypass"
 
@@ -63,6 +80,90 @@ async def verify_auth(
 
     return token
 
+
+async def get_current_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+) -> UserContext:
+    """Resolve bearer token to a UserContext (RBAC mode) or fall back to legacy."""
+    if settings.BYPASS_AUTH:
+        t = credentials.credentials if credentials else "bypass"
+        return UserContext(token=t, role="admin")
+
+    if not credentials:
+        raise HTTPException(status_code=403, detail="Missing Authorization header")
+
+    token = credentials.credentials
+
+    if not settings.RBAC_ENABLED:
+        # Legacy whitelist mode
+        whitelist = settings.auth_tokens
+        if not whitelist:
+            raise HTTPException(status_code=403, detail="Auth whitelist not configured")
+        if token not in whitelist:
+            raise HTTPException(status_code=403, detail="Token not in whitelist")
+        return UserContext(token=token)
+
+    # RBAC mode: resolve token via ApiToken table (preferred) or User.api_key_hash (fallback)
+    token_hash = _hash_token(token)
+    session = await new_session()
+    try:
+        # 1) Try ApiToken table (supports expiration + last_used_at)
+        from db.models import ApiToken
+        api_token_result = await session.exec(
+            select(ApiToken).where(ApiToken.token_hash == token_hash)
+        )
+        api_token = api_token_result.first()
+        if api_token is not None:
+            if api_token.expires_at and api_token.expires_at < datetime.now(timezone.utc):
+                raise HTTPException(status_code=403, detail="Token has expired")
+            # Update last_used_at (best-effort, don't fail auth if this write fails)
+            try:
+                api_token.last_used_at = datetime.now(timezone.utc)
+                session.add(api_token)
+                await session.commit()
+            except Exception:
+                pass
+            # Look up associated user
+            user_result = await session.exec(
+                select(User).where(User.id == api_token.user_id, User.active == True)
+            )
+            user = user_result.first()
+            if user is None:
+                raise HTTPException(status_code=403, detail="User deactivated")
+            return UserContext(
+                token=token,
+                user_id=user.id,
+                tenant_id=user.tenant_id or api_token.tenant_id,
+                role=user.role,
+            )
+
+        # 2) Fallback: check User.api_key_hash (bootstrap/legacy users without ApiToken row)
+        result = await session.exec(
+            select(User).where(User.api_key_hash == token_hash, User.active == True)
+        )
+        user = result.first()
+        if user is None:
+            logger.warning(f"RBAC: unknown token {token[:8]}...")
+            raise HTTPException(status_code=403, detail="Invalid or inactive token")
+        return UserContext(
+            token=token,
+            user_id=user.id,
+            tenant_id=user.tenant_id,
+            role=user.role,
+        )
+    finally:
+        await session.close()
+
+
+def scoped_query(tenant_id: str, model, *filters):
+    """Build a select() with optional tenant_id scoping when RBAC is enabled."""
+    stmt = select(model)
+    if settings.RBAC_ENABLED and tenant_id:
+        stmt = stmt.where(model.tenant_id == tenant_id)
+    for f in filters:
+        stmt = stmt.where(f)
+    return stmt
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Models
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -70,7 +171,8 @@ async def verify_auth(
 
 class TaskStartRequest(BaseModel):
     target_info: Dict[str, Any] = Field(..., description="Target IP, ports, OS hint, etc.")
-    max_iterations: int = Field(default=10, ge=1, le=50)
+    task_mode: str = Field(default="full_pentest", pattern="^(full_pentest|web_scan|cred_audit|phishing|cve_verify)$")
+    max_iterations: int = Field(default=25, ge=1, le=50)
     max_errors: int = Field(default=5, ge=1, le=20)
 
 
@@ -117,6 +219,11 @@ class VulnInfo(BaseModel):
     description: str = ""
     exploit_available: bool = False
     poc_stdout: str = ""
+    cvss_score: Optional[float] = None
+    cvss_severity: Optional[str] = None
+    exploit_maturity: Optional[str] = None
+    affected_versions: Optional[str] = None
+    fix_references: Optional[str] = None
 
 
 class PhishingInfo(BaseModel):
@@ -153,6 +260,7 @@ class PDFReportRequest(BaseModel):
     topo_image: str = ""
     include_topo: bool = True
     include_logs: bool = False
+    compliance_framework: str = ""  # dengbao20 | iso27001 | pcidss
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # DB helpers
@@ -162,6 +270,13 @@ class PDFReportRequest(BaseModel):
 async def _get_task(task_id: str, session: AsyncSession) -> Optional[Task]:
     """Fetch a task by id, or None."""
     result = await session.exec(select(Task).where(Task.id == task_id))
+    return result.one_or_none()
+
+
+async def _get_task_scoped(task_id: str, tenant_id: str, session: AsyncSession) -> Optional[Task]:
+    """Fetch a task by id, tenant-scoped when RBAC is enabled."""
+    stmt = scoped_query(tenant_id, Task, Task.id == task_id)
+    result = await session.exec(stmt)
     return result.one_or_none()
 
 
@@ -204,18 +319,25 @@ def _extract_from_logs(
         _extract_nmap_from_log(log_line, hosts)
         _extract_creds_from_log(log_line, credentials)
         _extract_phishing_from_log(log_line, phishing)
+        _extract_vuln_from_log(log_line, vulns)
+
+    seen_creds: set = set()
+    seen_vulns: set = set()
 
     for asset in compromised_assets:
         asset_type = asset.get("asset_type", "")
         if asset_type == "credential":
-            credentials.append(CredentialInfo(
-                protocol=asset.get("method", "unknown"),
-                ip=asset.get("target", ""),
-                port=0,
-                username=asset.get("detail", ""),
-                password_masked="****",
-                success=True,
-            ))
+            key = (asset.get("method", ""), asset.get("target", ""), asset.get("detail", ""))
+            if key not in seen_creds:
+                seen_creds.add(key)
+                credentials.append(CredentialInfo(
+                    protocol=asset.get("method", "unknown"),
+                    ip=asset.get("target", ""),
+                    port=0,
+                    username=asset.get("detail", ""),
+                    password_masked="****",
+                    success=True,
+                ))
         elif asset_type == "shell":
             target = asset.get("target", "")
             if target and target not in hosts:
@@ -225,14 +347,17 @@ def _extract_from_logs(
         elif asset_type in ("vuln", "hash", "loot", "session"):
             detail = asset.get("detail", "")
             method = asset.get("method", "")
-            cve_match = re.search(r"CVE-\d{4}-\d{4,}", detail, re.IGNORECASE)
-            vulns.append(VulnInfo(
-                cve=cve_match.group(0) if cve_match else "",
-                name=detail[:120] or method,
-                severity=_guess_severity(detail),
-                description=detail,
-                exploit_available=False,
-            ))
+            vkey = (detail[:200], method)
+            if vkey not in seen_vulns:
+                seen_vulns.add(vkey)
+                cve_match = re.search(r"CVE-\d{4}-\d{4,}", detail, re.IGNORECASE)
+                vulns.append(VulnInfo(
+                    cve=cve_match.group(0) if cve_match else "",
+                    name=detail[:120] or method,
+                    severity=_guess_severity(detail),
+                    description=detail,
+                    exploit_available=False,
+                ))
 
     if nmap_result and isinstance(nmap_result, dict):
         for h in nmap_result.get("hosts", []):
@@ -340,6 +465,30 @@ def _extract_creds_from_log(log_line: str, credentials: List[CredentialInfo]) ->
         ))
 
 
+def _extract_vuln_from_log(log_line: str, vulns: List[VulnInfo]) -> None:
+    """Parse web_scan findings from log output lines like:
+    [HIGH] lfi http://... (confidence: 90%) — evidence text
+    """
+    match = re.search(
+        r"\[(HIGH|MEDIUM|LOW|CRITICAL)\]\s+(\w+)\s+(\S+)\s+\(confidence:\s*(\d+)%\)\s*[—–-]\s*(.+)",
+        log_line,
+    )
+    if match:
+        severity_str, vuln_type, url, confidence, evidence = match.groups()
+        vkey = (vuln_type, evidence[:200])
+        # Dedup within this extraction pass
+        for existing in vulns:
+            if existing.name and evidence[:100] in existing.description:
+                return
+        vulns.append(VulnInfo(
+            cve="",
+            name=f"{vuln_type.upper()} in {url.split('?')[0]}"[:120],
+            severity=severity_str.lower(),
+            description=f"{vuln_type} @ {url} — {evidence.strip()[:500]}",
+            exploit_available=False,
+        ))
+
+
 def _extract_phishing_from_log(log_line: str, phishing: List[PhishingInfo]) -> None:
     match = re.search(r"\[phishing\] 邮件已生成:\s*'(.+?)'", log_line)
     if match:
@@ -361,6 +510,25 @@ def _guess_severity(text: str) -> str:
     return "low"
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# Running tasks registry (so cancel_task can actually cancel the coroutine)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+_running_tasks: dict[str, asyncio.Task] = {}
+
+
+def _track_broadcast_future(fut: asyncio.Task) -> None:
+    """Log exceptions from broadcast background tasks that would otherwise be silent."""
+
+    def _done_callback(f: asyncio.Task) -> None:
+        try:
+            f.result()
+        except Exception:
+            logger.exception("[ws] broadcast task failed")
+
+    fut.add_done_callback(_done_callback)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # Background runner
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -372,10 +540,12 @@ async def _execute_pentest_task(task_id: str, payload: TaskStartRequest) -> None
     """
     state = create_initial_state(
         target_info=payload.target_info,
+        task_mode=payload.task_mode,
         max_iterations=payload.max_iterations,
         max_errors=payload.max_errors,
     )
 
+    t_start = datetime.now(timezone.utc)
     logger.info(f"[task {task_id}] starting pentest against {payload.target_info}")
 
     await ws_manager.broadcast(task_id, {
@@ -388,6 +558,15 @@ async def _execute_pentest_task(task_id: str, payload: TaskStartRequest) -> None
     final_phase = "init"
     error_count = 0
 
+    # Accumulate merged state from the per-node updates — astream() with
+    # stream_mode="updates" yields only the node return dicts, not the
+    # full state.  Fields with operator.add / add_messages reducers arrive
+    # as one-item lists; we collect them into the merged result ourselves.
+    all_logs: List[str] = []
+    all_assets: List[Dict[str, Any]] = []
+    merged_plan: List[Dict[str, Any]] = []
+    merged_report: str = ""
+    merged_iteration: int = 0
     try:
         async for chunk in pentest_graph.astream(state, stream_mode="updates"):
             for node_name, node_output in chunk.items():
@@ -395,9 +574,24 @@ async def _execute_pentest_task(task_id: str, payload: TaskStartRequest) -> None
                 if isinstance(node_output, dict):
                     final_phase = node_output.get("phase", final_phase)
                     error_count = node_output.get("error_count", error_count)
+                    # Merge append-only fields
+                    if "execution_logs" in node_output:
+                        all_logs.extend(node_output["execution_logs"])
+                    if "compromised_assets" in node_output:
+                        all_assets.extend(node_output["compromised_assets"])
+                    # Replace fields — keep the last non-empty value
+                    if "attack_plan" in node_output:
+                        merged_plan = node_output["attack_plan"]
+                    if "final_report" in node_output and node_output["final_report"]:
+                        merged_report = node_output["final_report"]
+                    if "iteration" in node_output:
+                        merged_iteration = node_output["iteration"]
 
         logger.info(f"[task {task_id}] graph finished, phase={final_phase}")
 
+    except asyncio.CancelledError:
+        logger.info(f"[task {task_id}] cancelled while running, phase={final_phase}")
+        return
     except Exception as exc:
         logger.exception(f"[task {task_id}] graph execution crashed")
         await ws_manager.broadcast(task_id, {
@@ -408,18 +602,12 @@ async def _execute_pentest_task(task_id: str, payload: TaskStartRequest) -> None
         await _persist_task_failure(task_id, str(exc))
         return
 
-    # Consolidate final state
-    try:
-        final_state = await pentest_graph.ainvoke(state)
-    except Exception:
-        final_state = {}
-
     final_status = "completed" if final_phase not in ("failed",) else "failed"
-    execution_logs = final_state.get("execution_logs", [])
-    compromised_assets = final_state.get("compromised_assets", [])
-    attack_plan = final_state.get("attack_plan", [])
-    final_report = final_state.get("final_report", "")
-    iteration = final_state.get("iteration", 0)
+    execution_logs = all_logs
+    compromised_assets = all_assets
+    attack_plan = merged_plan
+    final_report = merged_report
+    iteration = merged_iteration
 
     # Persist to PostgreSQL
     await _persist_task_result(
@@ -444,7 +632,12 @@ async def _execute_pentest_task(task_id: str, payload: TaskStartRequest) -> None
         "timestamp": datetime.now(timezone.utc).isoformat(),
     })
 
-    logger.success(f"[task {task_id}] done — {len(compromised_assets)} asset(s)")
+    _running_tasks.pop(task_id, None)
+    active_tasks.dec()
+    tasks_total.labels(task_mode=payload.task_mode, status=final_status).inc()
+    elapsed = (datetime.now(timezone.utc) - t_start).total_seconds()
+    task_duration.observe(elapsed)
+    logger.success(f"[task {task_id}] done — {len(compromised_assets)} asset(s) in {elapsed:.0f}s")
 
 
 async def _persist_task_failure(task_id: str, error: str) -> None:
@@ -510,6 +703,7 @@ async def _persist_task_result(
             for host in structured["assets"]:
                 session.add(Asset(
                     task_id=task_id,
+                    tenant_id=task.tenant_id,
                     ip=host.ip,
                     hostname=host.hostname,
                     os=host.os,
@@ -523,6 +717,7 @@ async def _persist_task_result(
             for cred in structured["credentials"]:
                 session.add(Credential(
                     task_id=task_id,
+                    tenant_id=task.tenant_id,
                     protocol=cred.protocol,
                     ip=cred.ip,
                     port=cred.port,
@@ -532,14 +727,29 @@ async def _persist_task_result(
                 ))
 
             for vuln in structured["vulnerabilities"]:
+                vuln_dict = {"cve": vuln.cve, "name": vuln.name,
+                             "description": vuln.description, "severity": vuln.severity}
+                try:
+                    from plugins.cve_enricher import get_cve_enricher
+                    enricher = get_cve_enricher()
+                    if enricher._initialized and vuln.cve:
+                        vuln_dict = enricher.enrich_vulnerability(vuln_dict)
+                except Exception:
+                    pass
                 session.add(Vulnerability(
                     task_id=task_id,
+                    tenant_id=task.tenant_id,
                     cve=vuln.cve,
                     name=vuln.name,
-                    severity=vuln.severity,
-                    description=vuln.description,
+                    severity=vuln_dict.get("severity", vuln.severity),
+                    description=vuln_dict.get("description", vuln.description)[:2000],
                     exploit_available=vuln.exploit_available,
                     poc_stdout=vuln.poc_stdout,
+                    cvss_score=vuln_dict.get("cvss_score"),
+                    cvss_severity=vuln_dict.get("cvss_severity"),
+                    exploit_maturity=vuln_dict.get("exploit_maturity"),
+                    affected_versions=vuln_dict.get("affected_versions"),
+                    fix_references=vuln_dict.get("fix_references"),
                 ))
 
             await session.commit()
@@ -571,12 +781,12 @@ def _handle_node_broadcast(
 
     if node_name == "recon_and_planner":
         plan = output.get("attack_plan", [])
-        asyncio.ensure_future(ws_manager.broadcast(task_id, {
+        _track_broadcast_future(asyncio.create_task(ws_manager.broadcast(task_id, {
             "type": "ai_think",
             "message": f"Attack plan generated — {len(plan)} step(s)",
             "data": {"attack_plan": plan},
             "timestamp": ts,
-        }))
+        })))
     elif node_name == "exploit_executor":
         logs = output.get("execution_logs", [])
         last_log = logs[-1][:300] if logs else "tool executed"
@@ -586,7 +796,7 @@ def _handle_node_broadcast(
             "data": {"step_index": output.get("current_step_index")},
             "timestamp": ts,
         }
-        asyncio.ensure_future(ws_manager.broadcast(task_id, msg))
+        _track_broadcast_future(asyncio.create_task(ws_manager.broadcast(task_id, msg)))
         # Also broadcast critical tool_exec to warroom (CVE exploits, etc.)
         _maybe_broadcast_warroom(task_id, msg)
     elif node_name == "post_exploit_critic":
@@ -603,7 +813,7 @@ def _handle_node_broadcast(
             "data": {"assets": assets, "phase": output.get("phase")},
             "timestamp": ts,
         }
-        asyncio.ensure_future(ws_manager.broadcast(task_id, msg))
+        _track_broadcast_future(asyncio.create_task(ws_manager.broadcast(task_id, msg)))
         # Broadcast shell_got and vuln_found to warroom
         if event_type in ("shell_got", "vuln_found"):
             _maybe_broadcast_warroom(task_id, msg)
@@ -618,7 +828,7 @@ def _maybe_broadcast_warroom(task_id: str, msg: Dict[str, Any]) -> None:
         "data": msg.get("data"),
         "timestamp": msg.get("timestamp", datetime.now(timezone.utc).isoformat()),
     }
-    asyncio.ensure_future(ws_manager.broadcast_warroom(warroom_msg))
+    _track_broadcast_future(asyncio.create_task(ws_manager.broadcast_warroom(warroom_msg)))
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Routes
@@ -631,7 +841,7 @@ router = APIRouter(prefix="/api/v1/tasks", tags=["tasks"])
 async def start_task(
     payload: TaskStartRequest,
     session: AsyncSession = Depends(get_session),
-    token: str = Depends(verify_auth),
+    user: UserContext = Depends(get_current_user),
 ) -> TaskResponse:
     """
     Launch a new penetration testing task.  The task row is persisted to
@@ -640,19 +850,26 @@ async def start_task(
     task_id = uuid4().hex[:12]
     now = datetime.now(timezone.utc)
 
+    target_info = {**payload.target_info, "task_mode": payload.task_mode}
+
     task = Task(
         id=task_id,
         status="running",
         phase="init",
         target=payload.target_info.get("ip", ""),
-        target_info_json=json.dumps(payload.target_info, ensure_ascii=False),
+        tenant_id=user.tenant_id or None,
+        target_info_json=json.dumps(target_info, ensure_ascii=False),
         created_at=now,
         updated_at=now,
     )
     session.add(task)
     await session.commit()
 
-    asyncio.create_task(_execute_pentest_task(task_id, payload))
+    t = asyncio.create_task(_execute_pentest_task(task_id, payload))
+    _running_tasks[task_id] = t
+
+    tasks_total.labels(task_mode=payload.task_mode, status="started").inc()
+    active_tasks.inc()
 
     logger.info(f"[task {task_id}] created and dispatched")
 
@@ -667,6 +884,7 @@ async def start_task(
 async def get_report(
     task_id: str,
     session: AsyncSession = Depends(get_session),
+    user: UserContext = Depends(get_current_user),
 ) -> TaskReportResponse:
     """
     Return the current structured report for a task.
@@ -675,7 +893,7 @@ async def get_report(
     the dedicated Asset / Credential / Vulnerability tables for
     structured frontend tab content.
     """
-    task = await _get_task(task_id, session)
+    task = await _get_task_scoped(task_id, user.tenant_id, session)
     if task is None:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
 
@@ -705,6 +923,11 @@ async def get_report(
             cve=v.cve, name=v.name, severity=v.severity,
             description=v.description, exploit_available=v.exploit_available,
             poc_stdout=v.poc_stdout,
+            cvss_score=v.cvss_score,
+            cvss_severity=v.cvss_severity,
+            exploit_maturity=v.exploit_maturity,
+            affected_versions=v.affected_versions,
+            fix_references=v.fix_references,
         ))
 
     # ── Fallback: parse raw logs if DB detail tables are empty ─────────
@@ -750,6 +973,7 @@ async def generate_pdf_report(
     task_id: str,
     payload: PDFReportRequest = PDFReportRequest(),
     session: AsyncSession = Depends(get_session),
+    user: UserContext = Depends(get_current_user),
 ) -> StreamingResponse:
     """
     Generate a PDF penetration test report using fpdf2.
@@ -757,7 +981,7 @@ async def generate_pdf_report(
     Returns a downloadable PDF file with structured findings, asset
     inventory, credential summary, and optional attack topology chart.
     """
-    task = await _get_task(task_id, session)
+    task = await _get_task_scoped(task_id, user.tenant_id, session)
     if task is None:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
 
@@ -802,46 +1026,64 @@ async def generate_pdf_report(
 async def cancel_task(
     task_id: str,
     session: AsyncSession = Depends(get_session),
-    token: str = Depends(verify_auth),
+    user: UserContext = Depends(get_current_user),
 ) -> dict:
-    """Cancel a running task (marks it as 'cancelled' in the database)."""
-    task = await _get_task(task_id, session)
+    """Cancel a running task or physically delete a finished one."""
+    task = await _get_task_scoped(task_id, user.tenant_id, session)
     if task is None:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
-    if task.status != "running":
-        raise HTTPException(status_code=409, detail=f"Task is already {task.status}")
 
-    task.status = "cancelled"
-    task.updated_at = datetime.now(timezone.utc)
-    session.add(task)
+    if task.status == "running":
+        # ── Cancel running task ──────────────────────────────────────
+        task.status = "cancelled"
+        task.updated_at = datetime.now(timezone.utc)
+        session.add(task)
+        await session.commit()
+
+        running = _running_tasks.pop(task_id, None)
+        if running is not None:
+            running.cancel()
+
+        await ws_manager.broadcast(task_id, {
+            "type": "ai_think",
+            "message": "Task cancelled by user",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
+
+        return {"task_id": task_id, "status": "cancelled"}
+
+    # ── Delete finished task + related rows ──────────────────────────
+    await _delete_related(task_id, session)
+    await session.delete(task)
     await session.commit()
 
-    await ws_manager.broadcast(task_id, {
-        "type": "ai_think",
-        "message": "Task cancelled by user",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-    })
-
-    return {"task_id": task_id, "status": "cancelled"}
+    logger.info(f"[task {task_id}] deleted (was {task.status})")
+    return {"task_id": task_id, "status": "deleted"}
 
 
 @router.get("/")
 async def list_tasks(
     session: AsyncSession = Depends(get_session),
-    token: str = Depends(verify_auth),
+    user: UserContext = Depends(get_current_user),
 ) -> list[dict]:
-    """List all tasks (summary only)."""
-    tasks = (await session.exec(select(Task).order_by(Task.created_at.desc()))).all()
-    return [
-        {
+    """List all tasks (summary only), tenant-scoped when RBAC is enabled."""
+    stmt = scoped_query(user.tenant_id, Task).order_by(Task.created_at.desc())
+    tasks = (await session.exec(stmt)).all()
+    result = []
+    for t in tasks:
+        ti = _json_loads(t.target_info_json, {})
+        result.append({
             "task_id": t.id,
             "status": t.status,
             "phase": t.phase,
+            "target": t.target or ti.get("ip", ""),
+            "task_mode": ti.get("task_mode", "full_pentest"),
+            "iteration": t.iteration,
+            "error_count": t.error_count,
             "created_at": t.created_at.isoformat() if t.created_at else "",
             "updated_at": t.updated_at.isoformat() if t.updated_at else "",
-        }
-        for t in tasks
-    ]
+        })
+    return result
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # DB row → Pydantic converters
@@ -877,6 +1119,11 @@ def _db_vulns_to_vulninfo(db_vulns: list) -> List[VulnInfo]:
             cve=v.cve, name=v.name, severity=v.severity,
             description=v.description, exploit_available=v.exploit_available,
             poc_stdout=v.poc_stdout,
+            cvss_score=v.cvss_score,
+            cvss_severity=v.cvss_severity,
+            exploit_maturity=v.exploit_maturity,
+            affected_versions=v.affected_versions,
+            fix_references=v.fix_references,
         )
         for v in db_vulns
     ]
@@ -1098,6 +1345,51 @@ def _build_pdf(
             pdf.ln(1)
     else:
         _pdf_empty(pdf, "No vulnerabilities identified.", use_unicode)
+
+    # ── compliance gap analysis ─────────────────────────────────────────
+    framework = payload.compliance_framework
+    if framework in ("dengbao20", "iso27001", "pcidss"):
+        from reports.compliance import map_findings_to_compliance, generate_compliance_summary
+
+        # Convert structured data to dicts for the mapper
+        vuln_dicts = [
+            {"cve": _get_field(v, "cve"), "name": _get_field(v, "name"),
+             "severity": _get_field(v, "severity", "medium"),
+             "description": _get_field(v, "description", "")}
+            for v in vulns_list
+        ]
+        asset_dicts = [
+            {"ip": _get_field(a, "ip"), "hostname": _get_field(a, "hostname"),
+             "os": _get_field(a, "os"), "ports": str(_get_field(a, "ports", []))}
+            for a in assets_list
+        ]
+        cred_dicts = [
+            {"protocol": _get_field(c, "protocol"), "username": _get_field(c, "username"),
+             "password_masked": _get_field(c, "password_masked")}
+            for c in creds_list
+        ]
+
+        mapping = map_findings_to_compliance(vuln_dicts, asset_dicts, cred_dicts, framework)
+        summary = generate_compliance_summary(mapping, framework)
+
+        pdf.add_page()
+        _pdf_section(pdf, "合规差距分析", use_unicode)
+        pdf.set_fill_color(30, 41, 59)
+        pdf.set_text_color(148, 163, 184)
+        font_n8 = ("cjk", "", 8) if use_unicode else ("Helvetica", "", 8)
+        pdf.set_font(*font_n8)
+        for line in summary.split("\n")[:120]:
+            if not line.strip():
+                continue
+            if line.startswith("[") and "]" in line:
+                pdf.set_text_color(96, 165, 250)
+                pdf.cell(0, 5, line, new_x="LMARGIN", new_y="NEXT")
+            elif line.startswith(("修复建议", "描述", "关联")):
+                pdf.set_text_color(226, 232, 240)
+                pdf.cell(0, 5, f"  {line}", new_x="LMARGIN", new_y="NEXT")
+            else:
+                pdf.set_text_color(148, 163, 184)
+                pdf.cell(0, 5, f"  {line}", new_x="LMARGIN", new_y="NEXT")
 
     # ── timeline ────────────────────────────────────────────────────────
     pdf.add_page()

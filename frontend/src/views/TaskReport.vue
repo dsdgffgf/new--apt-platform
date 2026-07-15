@@ -19,6 +19,7 @@ const taskId = computed(() => route.params.taskId as string || '')
 const loading = ref(false)
 const exporting = ref(false)
 const report = ref<TaskReport | null>(null)
+const complianceFramework = ref('')
 
 // ── Computed ───────────────────────────────────────────────────────
 const assets = computed(() => report.value?.assets || [])
@@ -138,12 +139,28 @@ function initBarChart() {
 }
 
 // ── Severity helpers ───────────────────────────────────────────────
-const severityMap: Record<string, { type: '' | 'danger' | 'warning' | 'info' }> = {
+const severityMap: Record<string, { type: '' | 'danger' | 'warning' | 'info' | 'success' }> = {
   critical: { type: 'danger' },
   high: { type: 'danger' },
   medium: { type: 'warning' },
   low: { type: 'info' },
   info: { type: '' },
+}
+
+const maturityTag = (m: string | null) => {
+  if (!m || m === 'unproven') return { type: 'info' as const, label: '未证实' }
+  if (m === 'poc') return { type: 'warning' as const, label: 'PoC 存在' }
+  if (m === 'functional') return { type: 'danger' as const, label: '可利用' }
+  if (m === 'high') return { type: 'danger' as const, label: '野外利用' }
+  return { type: 'info' as const, label: m }
+}
+
+const cvssColor = (s: number | null) => {
+  if (!s) return '#909399'
+  if (s >= 9) return '#F56C6C'
+  if (s >= 7) return '#E6A23C'
+  if (s >= 4) return '#409EFF'
+  return '#67C23A'
 }
 
 // ── Data loading ───────────────────────────────────────────────────
@@ -168,6 +185,7 @@ async function exportPDF() {
   try {
     const blob = await downloadPDF(taskId.value, {
       executive_summary: report.value ? buildSummary(report.value) : '',
+      compliance_framework: complianceFramework.value,
     })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
@@ -194,9 +212,16 @@ onMounted(() => loadReport())
         <h3 class="report-title">任务报告 — {{ taskId }}</h3>
         <span class="report-meta">{{ phaseLabel }} · 耗时 {{ durationStr }} · 迭代 {{ report?.iteration ?? '-' }} 次</span>
       </div>
-      <el-button type="primary" :icon="Download" :loading="exporting" @click="exportPDF">
-        导出 PDF 报告
-      </el-button>
+      <div style="display: flex; gap: 8px; align-items: center;">
+        <el-select v-model="complianceFramework" placeholder="合规框架 (可选)" clearable size="default" style="width: 200px;">
+          <el-option label="等保 2.0" value="dengbao20" />
+          <el-option label="ISO 27001:2022" value="iso27001" />
+          <el-option label="PCI DSS v4.0" value="pcidss" />
+        </el-select>
+        <el-button type="primary" :icon="Download" :loading="exporting" @click="exportPDF">
+          导出 PDF 报告
+        </el-button>
+      </div>
     </div>
 
     <!-- ── 统计卡片 ────────────────────────────────────────────── -->
@@ -275,17 +300,39 @@ onMounted(() => loadReport())
           <span>漏洞发现 ({{ vulnCount }})</span>
         </div>
       </template>
-      <el-table v-if="vulns.length" :data="vulns" stripe size="small" empty-text="暂无漏洞" max-height="360">
+      <el-table v-if="vulns.length" :data="vulns" stripe size="small" empty-text="暂无漏洞" max-height="420">
         <el-table-column prop="cve" label="CVE" width="150" sortable />
-        <el-table-column prop="name" label="漏洞名称" min-width="220" sortable />
-        <el-table-column label="严重程度" width="100" sortable prop="severity">
+        <el-table-column prop="name" label="漏洞名称" min-width="180" sortable />
+        <el-table-column label="CVSS" width="70" sortable prop="cvss_score">
+          <template #default="{ row }">
+            <span v-if="row.cvss_score" class="mono" :style="{ color: cvssColor(row.cvss_score), fontWeight: 700 }">
+              {{ row.cvss_score.toFixed(1) }}
+            </span>
+            <span v-else class="muted">-</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="严重程度" width="95" sortable prop="severity">
           <template #default="{ row }">
             <el-tag :type="severityMap[row.severity]?.type || 'info'" size="small">
-              {{ row.severity }}
+              {{ row.cvss_severity || row.severity }}
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="description" label="描述" min-width="280" show-overflow-tooltip />
+        <el-table-column label="利用状态" width="105">
+          <template #default="{ row }">
+            <el-tag v-if="row.exploit_maturity" :type="maturityTag(row.exploit_maturity).type" size="small">
+              {{ maturityTag(row.exploit_maturity).label }}
+            </el-tag>
+            <span v-else class="muted">-</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="affected_versions" label="影响版本" min-width="160" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span v-if="row.affected_versions" class="mono" style="font-size:12px">{{ row.affected_versions }}</span>
+            <span v-else class="muted">-</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="description" label="描述" min-width="200" show-overflow-tooltip />
       </el-table>
       <div v-else class="empty-tab">暂无漏洞数据</div>
     </el-card>

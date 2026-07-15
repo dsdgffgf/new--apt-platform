@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends
+
+from api.routes.tasks import get_current_user, scoped_query, UserContext
 from pydantic import BaseModel, Field
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -67,23 +69,30 @@ router = APIRouter(prefix="/api/v1/warroom", tags=["warroom"])
 @router.get("/overview", response_model=WarRoomOverview)
 async def get_warroom_overview(
     session: AsyncSession = Depends(get_session),
+    user: UserContext = Depends(get_current_user),
 ) -> WarRoomOverview:
     """
     Return global stats and running-task summaries for the WarRoom dashboard.
 
     Aggregates data from the ``tasks``, ``assets``, ``credentials``, and
-    ``vulnerabilities`` tables across all tasks.
+    ``vulnerabilities`` tables across all tasks (tenant-scoped when RBAC enabled).
     """
-    # ── All tasks ────────────────────────────────────────────────────────
-    all_tasks = (await session.exec(select(Task).order_by(Task.created_at.desc()))).all()
+    tid = user.tenant_id
+
+    # ── All tasks (tenant-scoped) ────────────────────────────────────────
+    task_stmt = scoped_query(tid, Task).order_by(Task.created_at.desc())
+    all_tasks = (await session.exec(task_stmt)).all()
 
     completed = [t for t in all_tasks if t.status in ("completed", "failed", "cancelled")]
     running = [t for t in all_tasks if t.status == "running"]
 
-    # ── All detail rows ──────────────────────────────────────────────────
-    all_assets = (await session.exec(select(Asset))).all()
-    all_creds = (await session.exec(select(Credential))).all()
-    all_vulns = (await session.exec(select(Vulnerability))).all()
+    # ── All detail rows (tenant-scoped) ──────────────────────────────────
+    asset_stmt = scoped_query(tid, Asset)
+    cred_stmt = scoped_query(tid, Credential)
+    vuln_stmt = scoped_query(tid, Vulnerability)
+    all_assets = (await session.exec(asset_stmt)).all()
+    all_creds = (await session.exec(cred_stmt)).all()
+    all_vulns = (await session.exec(vuln_stmt)).all()
 
     # ── Global counters ──────────────────────────────────────────────────
     import json

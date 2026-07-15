@@ -13,6 +13,7 @@ from loguru import logger
 from pydantic import BaseModel, Field
 
 from api.routes.tasks import verify_auth
+from core.config import settings
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Models
@@ -64,6 +65,32 @@ _HOSTNAME_ALLOWLIST_PATTERNS = [
 # ═══════════════════════════════════════════════════════════════════════════════
 
 router = APIRouter(prefix="/api/v1/targets", tags=["targets"])
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# CVE search (uses CVEEnricher singleton)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+from typing import List as ListType
+from plugins.cve_enricher import get_cve_enricher, CVEEntry
+
+
+@router.get("/cve/search", response_model=ListType[dict])
+async def search_cve(
+    q: str = "",
+    token: str = Depends(verify_auth),
+) -> list:
+    """Search the NVD/CVE database by keyword, CPE string, or technology name."""
+    if not q or len(q.strip()) < 2:
+        return []
+    try:
+        enricher = get_cve_enricher()
+        await enricher.initialize(api_key=settings.NVD_API_KEY)
+        results = enricher.search(q.strip())
+        return [r.to_summary_dict() for r in results[:20]]
+    except Exception as exc:
+        logger.warning(f"[cve] search failed for {q!r}: {exc}")
+        return []
 
 
 @router.post("/validate", response_model=TargetValidateResponse)

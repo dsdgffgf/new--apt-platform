@@ -1,0 +1,65 @@
+# Dependencies
+node_modules/
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+
+# Git
+.git/
+.gitignore
+.gitattributes
+
+# Data & logs
+data/
+logs/
+*.db
+*.sqlite3
+
+# Reports (generated at runtime)
+backend/reports/
+reports/
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker
+docker-compose.override.yml
+
+# Tests & coverage
+.coverage
+htmlcov/
+.pytest_cache/
+*.cover
+
+# Documentation
+*.md
+!README.md
+
+# CI
+.github/
+
+# Offline images (large binaries)
+offline_images/
+
+# Python cache
+.mypy_cache/
+.ruff_cache/
+
+# Frontend build artifacts (rebuilt in Docker)
+frontend/dist/

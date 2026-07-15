@@ -45,9 +45,12 @@ class AgentState(BaseModel):
     # ── final output ───────────────────────────────────────────────────
     final_report: str = ""
 
+    # ── task mode ──────────────────────────────────────────────────────
+    task_mode: str = "full_pentest"  # full_pentest|web_scan|cred_audit|phishing|cve_verify
+
     # ── flow control ───────────────────────────────────────────────────
     iteration: int = 0
-    max_iterations: int = 10
+    max_iterations: int = 25
     error_count: int = 0
     max_errors: int = 5
     phase: str = "init"  # init | exploit | critic | retry | complete | failed
@@ -60,12 +63,14 @@ class AgentState(BaseModel):
 def create_initial_state(
     target_info: Dict[str, Any] | None = None,
     *,
-    max_iterations: int = 10,
+    task_mode: str = "full_pentest",
+    max_iterations: int = 25,
     max_errors: int = 5,
 ) -> AgentState:
     """Return a fresh AgentState ready for ``graph.ainvoke()``."""
     return AgentState(
         target_info=target_info or {},
+        task_mode=task_mode,
         max_iterations=max_iterations,
         max_errors=max_errors,
     )

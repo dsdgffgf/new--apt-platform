@@ -3,8 +3,8 @@ import { ref, computed, onMounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Refresh, View, CopyDocument } from '@element-plus/icons-vue'
-import { listTasks, getReport } from '@/api/task'
-import type { TaskSummary, TaskReport, VulnInfo } from '@/api/task'
+import { listTasks, getReport, searchCVE } from '@/api/task'
+import type { TaskSummary, TaskReport, VulnInfo, CVESearchResult } from '@/api/task'
 
 const route = useRoute()
 
@@ -109,6 +109,35 @@ function exportCredentialsCSV() {
   ElMessage.success('CSV 已导出')
 }
 
+// ── CVE search ──────────────────────────────────────────────────────
+const cveQuery = ref('')
+const cveResults = ref<CVESearchResult[]>([])
+const cveSearching = ref(false)
+const cveSearched = ref(false)
+
+async function doCVESearch() {
+  const q = cveQuery.value.trim()
+  if (q.length < 2) { ElMessage.warning('请输入至少 2 个字符'); return }
+  cveSearching.value = true
+  cveSearched.value = true
+  try {
+    cveResults.value = await searchCVE(q)
+    if (cveResults.value.length === 0) ElMessage.info('未找到相关 CVE')
+  } catch (e: any) {
+    ElMessage.error(e.message || 'CVE 搜索失败')
+    cveResults.value = []
+  } finally {
+    cveSearching.value = false
+  }
+}
+
+const cveSevTag = (severity: string) => {
+  const m: Record<string, string> = {
+    CRITICAL: 'danger', HIGH: 'warning', MEDIUM: '', LOW: 'info',
+  }
+  return m[severity] ?? 'info'
+}
+
 // ── Lifecycle ──────────────────────────────────────────────────────
 onMounted(async () => {
   await fetchTasks()
@@ -143,8 +172,51 @@ onMounted(async () => {
       </div>
     </el-card>
 
+    <!-- ── CVE 漏洞库搜索 ────────────────────────────────────────── -->
+    <el-card shadow="never" class="cve-search-card">
+      <template #header>
+        <span style="font-weight: 600;">CVE 漏洞库搜索</span>
+        <span style="font-size: 12px; color: #909399; margin-left: 8px;">NVD 数据库关键词检索</span>
+      </template>
+      <div style="display: flex; gap: 8px; margin-bottom: 12px;">
+        <el-input
+          v-model="cveQuery"
+          placeholder="搜索 CVE — 输入技术名/产品名/漏洞关键词"
+          size="default"
+          style="max-width: 480px;"
+          @keyup.enter="doCVESearch"
+          clearable
+        />
+        <el-button type="primary" :loading="cveSearching" @click="doCVESearch">搜索</el-button>
+      </div>
+      <div v-if="cveResults.length > 0" class="cve-result-list">
+        <div v-for="r in cveResults" :key="r.cve_id" class="cve-result-item">
+          <div class="cve-result-top">
+            <a :href="'https://nvd.nist.gov/vuln/detail/' + r.cve_id" target="_blank" style="color: #409EFF; font-weight: 600; text-decoration: none;">
+              {{ r.cve_id }}
+            </a>
+            <el-tag :type="cveSevTag(r.cvss_severity)" size="small" effect="dark">
+              {{ r.cvss_score }} — {{ r.cvss_severity }}
+            </el-tag>
+            <el-tag v-if="r.exploit_maturity" size="small" :type="r.exploit_maturity === 'high' ? 'danger' : 'warning'" effect="plain">
+              Exploit: {{ r.exploit_maturity }}
+            </el-tag>
+          </div>
+          <p class="cve-result-desc">{{ r.description }}</p>
+          <div v-if="r.fix_references?.length" class="cve-result-refs">
+            <span v-for="ref in r.fix_references.slice(0, 3)" :key="ref" style="font-size: 12px; color: #909399;">
+              🔗 <a :href="ref" target="_blank" style="color: #909399;">{{ ref.split('/').slice(0, 3).join('/') }}/...</a>
+            </span>
+          </div>
+        </div>
+      </div>
+      <div v-else-if="cveSearched && !cveSearching" style="font-size: 13px; color: #909399;">
+        未找到相关 CVE 条目
+      </div>
+    </el-card>
+
     <!-- ── 无数据 ───────────────────────────────────────────────── -->
-    <div v-if="!report" class="empty-state">
+    <div v-if="!report" class="empty-state" style="margin-top: 12px;">
       <p>请选择一个任务查看战果数据</p>
     </div>
 
@@ -305,6 +377,7 @@ onMounted(async () => {
     <el-dialog v-model="pocVisible" :title="pocTitle" width="680px" destroy-on-close>
       <div class="poc-output">{{ pocContent }}</div>
       <template #footer>
+        <el-button :icon="CopyDocument" @click="copyPassword(pocContent)">复制 PoC</el-button>
         <el-button type="primary" @click="pocVisible = false">关闭</el-button>
       </template>
     </el-dialog>
@@ -409,5 +482,49 @@ onMounted(async () => {
   word-break: break-all;
   max-height: 420px;
   overflow-y: auto;
+}
+
+/* ── CVE 搜索 ────────────────────────────────────────────────── */
+.cve-search-card {
+  border: 1px solid #ebeef5;
+}
+.cve-search-card :deep(.el-card__header) {
+  padding: 10px 16px;
+}
+.cve-search-card :deep(.el-card__body) {
+  padding: 12px 16px;
+}
+
+.cve-result-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+.cve-result-item {
+  padding: 10px 12px;
+  border: 1px solid #ebeef5;
+  border-radius: 6px;
+}
+.cve-result-item:hover {
+  border-color: #b3d8ff;
+}
+.cve-result-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.cve-result-desc {
+  font-size: 13px;
+  color: #606266;
+  margin: 4px 0;
+  line-height: 1.5;
+}
+.cve-result-refs {
+  display: flex;
+  gap: 12px;
+  margin-top: 4px;
 }
 </style>

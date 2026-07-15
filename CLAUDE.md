@@ -122,7 +122,7 @@ Static bearer-token whitelist via `AUTH_WHITELIST` env var (comma-separated). Th
 | `frontend/vite.config.ts` | Proxy `/api`→`:8000`, `/ws`→`ws://localhost:8000`, manualChunks |
 | `frontend/src/router/index.ts` | Routes: `/` warroom, `/tasks` list, `/report/:taskId` detail |
 | `frontend/src/layouts/MainLayout.vue` | Sidebar nav + auth token management in footer |
-| `frontend/src/components/HackerTerminal.vue` | xterm.js with ANSI color, typing effect for `ai_think` messages |
+
 | `frontend/src/components/AttackTopology.vue` | ECharts force graph (tree-shakeable imports) |
 | `frontend/src/views/ReportList.vue` | Task list with status badges, links to report detail |
 | `deploy/nginx.conf` | SPA fallback + `/api/` proxy + `/ws/` proxy (86400s timeout) |

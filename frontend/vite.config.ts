@@ -19,8 +19,6 @@ export default defineConfig({
           'vendor-element-plus': ['element-plus', '@element-plus/icons-vue'],
           // ECharts — ~1 MB, only used in AttackTopology / charts
           'vendor-echarts': ['echarts', 'echarts/core'],
-          // Data & viz utilities — medium size, infrequent updates
-          'vendor-xterm': ['xterm', 'xterm-addon-fit'],
         },
       },
     },

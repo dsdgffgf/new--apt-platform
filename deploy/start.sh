@@ -199,6 +199,34 @@ if [ "$SKIP_CHECK" = false ]; then
     # ── check critical env vars ────────────────────────────────────────────
     set -a; source .env; set +a
 
+    # Auto-generate SECRET_KEY if not set
+    if [ -z "${SECRET_KEY:-}" ]; then
+        NEW_SECRET=$(tr -dc 'a-zA-Z0-9' < /dev/urandom 2>/dev/null | head -c 64 || python3 -c "import secrets; print(secrets.token_hex(32))" 2>/dev/null || echo '')
+        if [ -n "$NEW_SECRET" ]; then
+            echo "SECRET_KEY=$NEW_SECRET" >> .env
+            export SECRET_KEY="$NEW_SECRET"
+            ok "Auto-generated SECRET_KEY (64 chars)"
+        else
+            warn "Could not generate SECRET_KEY — token hashing will use a default salt"
+        fi
+    else
+        ok "SECRET_KEY is configured"
+    fi
+
+    # Auto-generate DB_PASSWORD if not set
+    if [ -z "${DB_PASSWORD:-}" ]; then
+        NEW_DB_PW=$(tr -dc 'a-zA-Z0-9' < /dev/urandom 2>/dev/null | head -c 32 || python3 -c "import secrets; print(secrets.token_hex(16))" 2>/dev/null || echo '')
+        if [ -n "$NEW_DB_PW" ]; then
+            echo "DB_PASSWORD=$NEW_DB_PW" >> .env
+            export DB_PASSWORD="$NEW_DB_PW"
+            ok "Auto-generated DB_PASSWORD (32 chars)"
+        else
+            fail "DB_PASSWORD must be set — cannot proceed without a database password"
+        fi
+    else
+        ok "DB_PASSWORD is configured"
+    fi
+
     if [ -z "${LLM_API_KEY:-}" ] || [ "$LLM_API_KEY" = "sk-your-key-here" ]; then
         warn "LLM_API_KEY is not set or still has the placeholder value"
         warn "  → Edit .env and set LLM_API_KEY to your actual key"

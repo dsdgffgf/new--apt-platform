@@ -18,7 +18,9 @@ const events = ref<WarRoomEvent[]>([])
 const wsConnected = ref(false)
 let ws: WebSocket | null = null
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+let reconnectDelay = 1000
 const MAX_EVENTS = 80
+const WS_RECONNECT_MAX = 30000
 
 // ── Computed ───────────────────────────────────────────────────────
 const runningTasks = computed(() => overview.value?.running_tasks ?? [])
@@ -98,10 +100,12 @@ function loadTopology() {
 function connectWarRoomWs() {
   if (ws && ws.readyState === WebSocket.OPEN) return
   const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
-  ws = new WebSocket(`${protocol}//${location.host}/ws/warroom`)
+  const token = localStorage.getItem('pentest_token') || ''
+  ws = new WebSocket(`${protocol}//${location.host}/ws/warroom?token=${encodeURIComponent(token)}`)
 
   ws.onopen = () => {
     wsConnected.value = true
+    reconnectDelay = 1000
     events.value.unshift({
       type: 'ai_think', task_id: '', message: '全局事件流已连接',
       timestamp: new Date().toISOString(),
@@ -124,7 +128,8 @@ function connectWarRoomWs() {
 
 function scheduleWsReconnect() {
   if (reconnectTimer !== null) clearTimeout(reconnectTimer)
-  reconnectTimer = setTimeout(connectWarRoomWs, 5000)
+  reconnectTimer = setTimeout(connectWarRoomWs, reconnectDelay)
+  reconnectDelay = Math.min(reconnectDelay * 2, WS_RECONNECT_MAX)
 }
 
 // ── Helpers ────────────────────────────────────────────────────────

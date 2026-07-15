@@ -81,7 +81,7 @@ function buildOption() {
     legend: {
       data: categories.map(c => c.name),
       bottom: 8,
-      textStyle: { color: '#94a3b8', fontSize: 10 },
+      textStyle: { color: '#606266', fontSize: 10 },
     },
     series: [
       // ── Graph (force layout) ────────────────────────────────────
@@ -112,7 +112,7 @@ function buildOption() {
             show: true,
             position: 'right',
             fontSize: 11,
-            color: '#e2e8f0',
+            color: '#303133',
             formatter: '{b}',
           },
         })),
@@ -123,13 +123,13 @@ function buildOption() {
             show: true,
             formatter: e.label || '',
             fontSize: 9,
-            color: e.label ? '#fbbf24' : '#475569',
-            backgroundColor: e.label ? 'rgba(15, 23, 42, 0.85)' : undefined,
+            color: e.label ? '#303133' : '#909399',
+            backgroundColor: e.label ? 'rgba(255, 255, 255, 0.9)' : undefined,
             padding: e.label ? [2, 4] : undefined,
             borderRadius: 3,
           },
           lineStyle: {
-            color: e.lineStyle?.color ?? (e.label ? '#fbbf24' : '#475569'),
+            color: e.lineStyle?.color ?? (e.label ? '#E6A23C' : '#c0c4cc'),
             width: e.lineStyle?.width ?? (e.label ? 2 : 1),
             curveness: 0.25,
             type: e.lineStyle?.type ?? 'solid',
@@ -289,7 +289,7 @@ onMounted(async () => {
   await nextTick()
   if (!containerRef.value) return
 
-  chart = echarts.init(containerRef.value, 'dark')
+  chart = echarts.init(containerRef.value)
   chart.setOption(buildOption())
   chart.on('dblclick', fitView)
 

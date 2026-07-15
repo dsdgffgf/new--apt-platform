@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, reactive, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { Search, RefreshRight, Plus, Download, View, Delete } from '@element-plus/icons-vue'
+import { Search, RefreshRight, Plus, Download, View, Delete, Document } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { FormInstance } from 'element-plus'
 import { listTasks, cancelTask } from '@/api/task'
@@ -20,6 +20,14 @@ const statusOptions = [
   { label: '失败', value: 'failed' },
   { label: '已取消', value: 'cancelled' },
 ]
+
+const modeLabels: Record<string, string> = {
+  full_pentest: '全面渗透',
+  web_scan: 'Web扫描',
+  cred_audit: '弱口令审计',
+  phishing: '钓鱼演练',
+  cve_verify: 'CVE验证',
+}
 
 // ── Table ────────────────────────────────────────────────────────
 const tableData = ref<TaskSummary[]>([])
@@ -49,17 +57,27 @@ async function fetchTasks() {
   loading.value = true
   try {
     const tasks = await listTasks()
-    // Client-side filter (backend list endpoint has no filter params)
     let filtered = [...tasks]
     if (searchForm.keyword) {
       const kw = searchForm.keyword.toLowerCase()
-      filtered = filtered.filter(t => t.task_id.includes(kw))
+      filtered = filtered.filter(t =>
+        t.task_id.includes(kw) || t.target.toLowerCase().includes(kw)
+      )
     }
     if (searchForm.status) {
       filtered = filtered.filter(t => t.status === searchForm.status)
     }
+    if (searchForm.dateRange && searchForm.dateRange.length === 2) {
+      const [start, end] = searchForm.dateRange.map(d => new Date(d).getTime())
+      filtered = filtered.filter(t => {
+        const ct = new Date(t.created_at).getTime()
+        return ct >= start && ct <= end + 86400000
+      })
+    }
     pagination.total = filtered.length
-    tableData.value = filtered
+    // Client-side pagination
+    const start = (pagination.currentPage - 1) * pagination.pageSize
+    tableData.value = filtered.slice(start, start + pagination.pageSize)
   } catch {
     ElMessage.error('获取任务列表失败')
     tableData.value = []
@@ -81,6 +99,15 @@ function onReset() {
   fetchTasks()
 }
 
+// ── Progress ─────────────────────────────────────────────────────
+function taskProgress(task: TaskSummary): number {
+  if (task.status === 'completed' || task.status === 'success') return 100
+  if (task.status === 'failed' || task.status === 'cancelled') return task.iteration ? Math.min(95, Math.round((task.iteration / 25) * 100)) : 0
+  return Math.min(95, Math.max(5, Math.round(((task.iteration || 0) / 25) * 100)))
+}
+
+const MAX_ITERATIONS = 25
+
 // ── Actions ──────────────────────────────────────────────────────
 function viewReport(taskId: string) {
   router.push(`/report/${taskId}`)
@@ -91,16 +118,40 @@ async function removeTask(taskId: string) {
     await ElMessageBox.confirm('确认删除该任务？', '提示', { type: 'warning' })
   } catch { return }
   try {
-    await cancelTask(taskId)
-    ElMessage.success('任务已删除')
+    const res = await cancelTask(taskId)
+    ElMessage.success(res.status === 'deleted' ? '任务已删除' : '任务已取消')
     fetchTasks()
   } catch {
-    ElMessage.error('删除失败')
+    ElMessage.error('操作失败')
   }
+}
+
+function exportCSV() {
+  if (tableData.value.length === 0) {
+    ElMessage.warning('无数据可导出')
+    return
+  }
+  const header = '任务ID,目标,状态,阶段,模式,迭代,错误数,创建时间'
+  const rows = tableData.value.map(t =>
+    `${t.task_id},"${t.target || ''}",${t.status},${t.phase},${modeLabels[t.task_mode] || t.task_mode},${t.iteration},${t.error_count},"${t.created_at}"`
+  )
+  const csv = '﻿' + [header, ...rows].join('\n')
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url; a.download = `tasks_${new Date().toISOString().slice(0, 10)}.csv`
+  a.click(); URL.revokeObjectURL(url)
+  ElMessage.success('已导出 CSV')
 }
 
 function handleSizeChange() {
   pagination.currentPage = 1
+  fetchTasks()
+}
+
+function formatDate(ts: string): string {
+  if (!ts) return '-'
+  return new Date(ts).toLocaleString()
 }
 
 onMounted(() => fetchTasks())
@@ -112,7 +163,7 @@ onMounted(() => fetchTasks())
     <el-card shadow="never" class="search-card">
       <el-form ref="formRef" :model="searchForm" inline>
         <el-form-item label="关键词">
-          <el-input v-model="searchForm.keyword" placeholder="任务ID或IP" clearable style="width: 220px;" @keyup.enter="onSearch" />
+          <el-input v-model="searchForm.keyword" placeholder="任务ID或目标IP" clearable style="width: 220px;" @keyup.enter="onSearch" />
         </el-form-item>
         <el-form-item label="状态">
           <el-select v-model="searchForm.status" placeholder="全部" clearable style="width: 140px;">
@@ -140,26 +191,61 @@ onMounted(() => fetchTasks())
     <div class="toolbar">
       <div class="toolbar-left">
         <el-button type="primary" :icon="Plus" @click="router.push('/tasks/create')">新增任务</el-button>
-        <el-button :icon="Download">导出</el-button>
+        <el-button :icon="Download" @click="exportCSV">导出 CSV</el-button>
+      </div>
+      <div class="toolbar-right">
+        <span class="toolbar-total">共 {{ pagination.total }} 条</span>
       </div>
     </div>
 
     <!-- ═══════════ 数据表格 ═══════════ -->
     <el-card shadow="never" class="table-card">
       <el-table :data="tableData" v-loading="loading" stripe style="width: 100%;">
-        <el-table-column prop="task_id" label="任务ID" width="140" />
-        <el-table-column prop="target" label="目标IP" min-width="160" />
-        <el-table-column label="状态" width="100">
+        <el-table-column prop="task_id" label="任务ID" width="130">
+          <template #default="{ row }">
+            <code class="mono">{{ row.task_id }}</code>
+          </template>
+        </el-table-column>
+        <el-table-column prop="target" label="目标" min-width="140" show-overflow-tooltip />
+        <el-table-column label="模式" width="110">
+          <template #default="{ row }">
+            <el-tag size="small" type="info">{{ modeLabels[row.task_mode] || row.task_mode || '全面渗透' }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="90">
           <template #default="{ row }">
             <el-tag :type="statusStyle(row.status).type" size="small">
               {{ statusStyle(row.status).label }}
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="phase" label="阶段" width="90" />
-        <el-table-column label="操作" width="160" fixed="right">
+        <el-table-column prop="phase" label="阶段" width="80">
           <template #default="{ row }">
-            <el-button text type="primary" size="small" :icon="View" @click="viewReport(row.task_id)">查看</el-button>
+            <span class="phase-text">{{ row.phase }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="进度" width="140">
+          <template #default="{ row }">
+            <div class="progress-cell">
+              <el-progress
+                :percentage="taskProgress(row)"
+                :stroke-width="6"
+                :show-text="false"
+                :status="row.status === 'failed' ? 'exception' : row.status === 'completed' || row.status === 'success' ? 'success' : undefined"
+              />
+              <span class="progress-text">{{ row.iteration }}/{{ MAX_ITERATIONS }} 迭代</span>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="创建时间" width="170">
+          <template #default="{ row }">
+            {{ formatDate(row.created_at) }}
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="180" fixed="right">
+          <template #default="{ row }">
+            <el-button text type="primary" size="small" :icon="Document" @click="viewReport(row.task_id)">报告</el-button>
+            <el-button text type="primary" size="small" :icon="View" @click="router.push(`/monitor/${row.task_id}`)">监控</el-button>
             <el-button text type="danger" size="small" :icon="Delete" @click="removeTask(row.task_id)">删除</el-button>
           </template>
         </el-table-column>
@@ -198,6 +284,11 @@ onMounted(() => fetchTasks())
   align-items: center;
 }
 
+.toolbar-total {
+  font-size: 12px;
+  color: #909399;
+}
+
 .table-card :deep(.el-card__body) {
   padding: 0;
 }
@@ -210,6 +301,35 @@ onMounted(() => fetchTasks())
   background: #fafafa;
   color: #606266;
   font-weight: 600;
+}
+
+.mono {
+  font-family: 'Cascadia Code', 'Fira Code', 'Consolas', monospace;
+  font-size: 12px;
+  color: #409EFF;
+}
+
+.phase-text {
+  font-size: 12px;
+  color: #606266;
+}
+
+.progress-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.progress-cell :deep(.el-progress) {
+  flex: 1;
+}
+
+.progress-text {
+  font-size: 11px;
+  color: #909399;
+  white-space: nowrap;
+  min-width: 58px;
+  text-align: right;
 }
 
 .pagination-wrap {

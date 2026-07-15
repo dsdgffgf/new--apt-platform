@@ -123,24 +123,36 @@ class LLMManager:
         Raises:
             LLMError: Both the primary and fallback models failed.
         """
+        import time as _time
+
         messages = self._inject_system_prompt(messages)
         primary = self._route(task_type)
         fallback = self._fallback(task_type)
 
+        from core.metrics import llm_calls as _lc, llm_latency as _ll
+
+        t0 = _time.perf_counter()
         try:
-            return await self._try_with_retry(
+            result = await self._try_with_retry(
                 messages, primary, temperature, max_tokens, timeout
             )
+            _lc.labels(task_type=task_type.value, model=primary, status="ok").inc()
+            _ll.labels(task_type=task_type.value).observe(_time.perf_counter() - t0)
+            return result
         except Exception as _primary_err:
             logger.warning(
                 f"Primary model '{primary}' exhausted → falling back to '{fallback}'"
                 f"  (reason: {_primary_err!r})"
             )
             try:
-                return await self._try_with_retry(
+                result = await self._try_with_retry(
                     messages, fallback, temperature, max_tokens, timeout
                 )
+                _lc.labels(task_type=task_type.value, model=fallback, status="fallback_ok").inc()
+                _ll.labels(task_type=task_type.value).observe(_time.perf_counter() - t0)
+                return result
             except Exception as _fallback_err:
+                _lc.labels(task_type=task_type.value, model=fallback, status="error").inc()
                 raise LLMError(
                     f"All models exhausted. "
                     f"primary={primary} ({_primary_err!r}), fallback={fallback} ({_fallback_err!r})"
@@ -148,13 +160,21 @@ class LLMManager:
 
     # ── internal helpers ───────────────────────────────────────────────
 
-    def _litellm_kwargs(self) -> Dict[str, Any]:
-        """Extra kwargs forwarded to litellm — always passes api_key so
-        persisted settings (loaded after import) take effect."""
-        kwargs: Dict[str, Any] = {"api_key": settings.LLM_API_KEY}
+    def _litellm_kwargs(self, model: str = "") -> Dict[str, Any]:
+        """Extra kwargs forwarded to litellm with provider-specific api_key."""
+        from core.model_providers import get_active_api_base, get_active_provider_key
+
+        providers = getattr(settings, 'providers', {})
+        api_key = get_active_provider_key(providers, model) or settings.LLM_API_KEY or "sk-placeholder"
+        kwargs: Dict[str, Any] = {"api_key": api_key}
+
         if self._vllm_enabled:
             kwargs["api_base"] = settings.VLLM_ENDPOINT
             kwargs["custom_llm_provider"] = "openai"
+        elif providers:
+            api_base = get_active_api_base(providers, model)
+            if api_base:
+                kwargs["api_base"] = api_base
         return kwargs
 
     @retry(
@@ -189,7 +209,7 @@ class LLMManager:
                     messages=messages,
                     temperature=temperature,
                     max_tokens=max_tokens,
-                    **self._litellm_kwargs(),
+                    **self._litellm_kwargs(model),
                 ),
                 timeout=timeout,
             )

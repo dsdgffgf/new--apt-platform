@@ -70,9 +70,7 @@ const routes: RouteRecordRaw[] = [
       },
       {
         path: 'report',
-        name: 'report-list',
-        meta: { title: '报告导出' },
-        component: () => import('@/views/ReportList.vue'),
+        redirect: '/tasks',
       },
     ],
   },

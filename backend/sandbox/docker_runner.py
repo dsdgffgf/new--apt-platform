@@ -223,6 +223,7 @@ class SecureSandbox:
         env_vars: Dict[str, str] | None = None,
         timeout: int | None = None,
         keep_container: bool = False,
+        allow_network: bool = False,
     ) -> SandboxResult:
         """
         Execute *poc_code* inside an isolated container.
@@ -262,15 +263,25 @@ class SecureSandbox:
             # ── 1. Build tar archive with PoC code ─────────────────
             tar_bytes = self._build_code_tar(poc_code, extra_files or {})
 
-            # ── 2. Create container (do NOT start yet) ─────────────
+            # ── 2. Write PoC to host temp dir, mount into container ────
+            host_tmp = tempfile.mkdtemp(prefix="sandbox_")
+            poc_dir = Path(host_tmp) / "poc"
+            poc_dir.mkdir(parents=True)
+            (poc_dir / "main.py").write_text(poc_code, encoding="utf-8")
+            for fname, content in (extra_files or {}).items():
+                (poc_dir / fname).write_text(str(content), encoding="utf-8")
+
+            # ── 3. Create + run container (no put_archive needed) ──────
+            net_mode = "bridge" if allow_network else "none"
             container = await asyncio.to_thread(
-                self.client.containers.create,
+                self.client.containers.run,
                 image=self.config.image,
-                command=["python3", "/tmp/poc/main.py"],
-                network_mode="none",
+                command=["python3", "/poc/main.py"],
+                network_mode=net_mode,
                 mem_limit=self.config.mem_limit,
                 read_only=True,
                 tmpfs={"/tmp": f"size={self.config.tmpfs_size},mode=1777"},
+                volumes={str(poc_dir): {"bind": "/poc", "mode": "ro"}},
                 security_opt=["no-new-privileges"],
                 cap_drop=["ALL"],
                 pids_limit=self.config.pids_limit,
@@ -282,20 +293,9 @@ class SecureSandbox:
                     "PYTHONDONTWRITEBYTECODE": "1",
                     **(env_vars or {}),
                 },
-                working_dir="/tmp/poc",
+                remove=False,
+                detach=True,
             )
-
-            logger.debug(f"[sandbox] container created: {container.id[:12]}")
-
-            # ── 3. Inject tar archive into /tmp ───────────────────
-            await asyncio.to_thread(
-                container.put_archive,
-                path="/tmp",
-                data=tar_bytes,
-            )
-
-            # ── 4. Start + wait ───────────────────────────────────
-            await asyncio.to_thread(container.start)
 
             exit_info = await asyncio.to_thread(container.wait, timeout=timeout)
 
